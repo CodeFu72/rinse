@@ -8,11 +8,17 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn path() -> PathBuf {
+    // An empty XDG_CONFIG_HOME counts as unset (review #21).
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
     base.join("rinse").join("settings.json")
 }
+
+/// One settings write at a time: the window and the page's requests run on different
+/// threads (review #4).
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn defaults() -> Value {
     json!({
@@ -49,15 +55,24 @@ pub fn settings() -> Value {
 }
 
 pub fn update_settings(patch: &Value) -> Result<Value, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = path();
+    // A settings file that can't be read is set aside, never silently replaced, so
+    // custom tasks in it can be recovered (review #4).
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        if !matches!(serde_json::from_str::<Value>(&raw), Ok(Value::Object(_))) {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            std::fs::rename(&p, p.with_extension(format!("json.unreadable-{stamp}"))).map_err(|e| e.to_string())?;
+        }
+    }
     let mut s = settings();
     if let Value::Object(p) = patch {
         for (k, v) in p {
             s[k.as_str()] = v.clone();
         }
     }
-    let p = path();
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("json.tmp");
+    let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
     Ok(s)
@@ -82,7 +97,7 @@ pub fn clipboard_get() -> Result<String, String> {
     let out = Command::new("wl-paste")
         .args(["--no-newline", "--type", "text"])
         .output()
-        .map_err(|e| format!("wl-paste: {e}"))?;
+        .map_err(|e| clipboard_tool_error("wl-paste", e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return if err.contains("No selection") || err.contains("Nothing is copied") {
@@ -94,15 +109,60 @@ pub fn clipboard_get() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn clipboard_tool_error(tool: &str, e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "wl-clipboard isn't installed (on Omarchy/Arch: sudo pacman -S wl-clipboard).".into()
+    } else {
+        format!("{tool}: {e}")
+    }
+}
+
+/// Puts text on the clipboard and reports a failure instead of claiming success (review #8).
 pub fn clipboard_set(text: &str) -> Result<(), String> {
     let mut child = Command::new("wl-copy")
         .args(["--type", "text/plain;charset=utf-8"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("wl-copy: {e}"))?;
-    child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    child.wait().map_err(|e| e.to_string())?;
-    Ok(())
+        .map_err(|e| clipboard_tool_error("wl-copy", e))?;
+    let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Couldn't copy to the clipboard. {}", err.trim()));
+    }
+    written.map_err(|e| format!("Couldn't copy to the clipboard: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test owns XDG_CONFIG_HOME for the whole process.
+    #[test]
+    fn settings_writes_are_safe() {
+        let dir = std::env::temp_dir().join(format!("rinse-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+
+        // Many writers at once: every key lands, nothing fails (review #4).
+        let handles: Vec<_> = (0..8).map(|i| std::thread::spawn(move || update_settings(&json!({ format!("k{i}"): i })))).collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let s = settings();
+        for i in 0..8 {
+            assert_eq!(s[format!("k{i}")], i);
+        }
+
+        // An unreadable file is set aside, not silently replaced.
+        std::fs::write(path(), "{ \"tasks\": [ broken").unwrap();
+        update_settings(&json!({ "tab_width": 2 })).unwrap();
+        let kept = std::fs::read_dir(path().parent().unwrap()).unwrap().filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+        assert!(kept, "the broken file should be kept beside the new one");
+        assert_eq!(settings()["tab_width"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -24,8 +24,7 @@ fn font(name: &str) -> Option<&'static [u8]> {
 pub fn start() -> (u16, String) {
     let server = Server::http("127.0.0.1:0").expect("bind loopback");
     let port = server.server_addr().to_ip().expect("ip addr").port();
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-    let token = format!("{:x}{nanos:x}", std::process::id());
+    let token = random_token();
     let tok = token.clone();
     std::thread::spawn(move || {
         for rq in server.incoming_requests() {
@@ -34,6 +33,13 @@ pub fn start() -> (u16, String) {
         }
     });
     (port, token)
+}
+
+/// 32 random bytes from the kernel, as hex (review #1: the old token was PID + time).
+pub fn random_token() -> String {
+    let mut buf = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).expect("read /dev/urandom");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn header(k: &str, v: &str) -> Header {
@@ -112,7 +118,8 @@ fn api(path: &str, req: &Value) -> Result<Value, String> {
         }
         "/api/find" => find::find(text, &find::Query::from_json(req))?,
         "/api/replace" => {
-            let (out, count) = find::replace_all(text, &find::Query::from_json(req), req["replace"].as_str().unwrap_or_default())?;
+            let (q, with) = (find::Query::from_json(req), req["replace"].as_str().unwrap_or_default());
+            let (out, count) = if req["once"].as_bool() == Some(true) { find::replace_first(text, &q, with)? } else { find::replace_all(text, &q, with)? };
             json!({ "text": out, "count": count })
         }
         "/api/stats" => find::stats(text),
@@ -124,4 +131,15 @@ fn api(path: &str, req: &Value) -> Result<Value, String> {
         "/api/settings" => json!({ "settings": store::update_settings(&req["patch"])? }),
         _ => return Err(format!("unknown endpoint {path}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tokens_are_random_and_long() {
+        let (a, b) = (super::random_token(), super::random_token());
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
 }

@@ -32,13 +32,20 @@ function toast(msg, error = false) {
 }
 
 // ---------- editing (undo-friendly) ----------
+// A text box always stores line breaks as \n, so Windows (\r\n) and old-Mac (\r) breaks
+// are converted first. Otherwise the check below thought the insert had failed and did it
+// a second time: the whole text doubled, or text after a selection vanished (review #3).
+const lf = (s) => s.replace(/\r\n?/g, "\n");
 function replaceRange(start, end, str) {
+  str = lf(str);
   const top = ta.scrollTop;
+  const before = ta.value;
   ta.focus();
   ta.setSelectionRange(start, end);
   let ok = false;
   try { ok = document.execCommand(str === "" ? "delete" : "insertText", false, str); } catch { ok = false; }
-  if (!ok || ta.value.slice(start, start + str.length) !== str) {
+  // Fall back only if the editing command really didn't change anything.
+  if (!ok || (ta.value === before && before.slice(start, end) !== str)) {
     ta.setRangeText(str, start, end, "end");
     ta.dispatchEvent(new Event("input"));
   }
@@ -63,8 +70,12 @@ async function runSteps(steps, label, el) {
   const t = target();
   if (!t.text) return toast("Nothing to clean yet: paste some text first.");
   try {
+    const snapshot = ta.value;
     const r = await api("/api/run", { text: t.text, steps });
     if (!r.changed) return toast(`${label}: already clean ✓`);
+    // The text changed while the tool ran (typing, or another tool): don't paste the
+    // result over the wrong spot (review #9).
+    if (ta.value !== snapshot) return toast(`${label}: the text changed while it ran, so nothing was replaced. Try again.`, true);
     replaceRange(t.start, t.end, r.text);
     if (t.selection) ta.setSelectionRange(t.start, t.start + r.text.length);
     if (el) { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); }
@@ -90,6 +101,7 @@ async function paste() {
       return toast(label);
     }
     const [s, e] = [ta.selectionStart, ta.selectionEnd];
+    text = lf(text);
     replaceRange(s, e, text);
     ta.setSelectionRange(s + text.length, s + text.length);
     toast(`${label} ${s === e ? "at the cursor" : "over the selection"} · Ctrl+Z to undo`);
@@ -116,8 +128,11 @@ async function rinseClipboard() {
 }
 
 // ---------- highlight backdrop: find matches + hidden characters ----------
-const ZERO = /[​‌‎‏⁠-⁤﻿­᠎￼‪-‮⁦-⁩؜\u0000-\u0008\u000B-\u001F\u007F-\u009F]/;
-const ODD = /[   -   　]/;
+// The same lists as Rust's ops::is_invisible / is_odd_space, written as escapes so
+// they can't be lost in an edit (review #17). Stray joiners are checked separately.
+const ZERO = /[\u200B\u200C\u200E\u200F\u2060-\u2064\uFEFF\u00AD\u180E\uFFFC\u202A-\u202E\u2066-\u2069\u061C\u115F\u1160\u3164\uFFA0\u0000-\u0008\u000B-\u001F\u007F-\u009F]/;
+const ODD = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/;
+const EMOJI = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\uFE0F\u{2194}-\u{21FF}\u{2300}-\u{23FF}]/u;
 const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 
 function renderPlain(str, showHidden) {
@@ -127,12 +142,15 @@ function renderPlain(str, showHidden) {
   lines.forEach((line, i) => {
     const trail = line.match(/[ \t]+$/);
     const body = trail ? line.slice(0, trail.index) : line;
-    for (const ch of body) {
-      if (ZERO.test(ch)) out += `<span class="z">${esc(ch)}</span>`;
+    const chars = [...body];
+    chars.forEach((ch, j) => {
+      // A joiner between two emoji belongs to the emoji; anywhere else it's junk.
+      const strayJoiner = ch === "\u200D" && !(EMOJI.test(chars[j - 1] || "") && EMOJI.test(chars[j + 1] || ""));
+      if (strayJoiner || ZERO.test(ch)) out += `<span class="z">${esc(ch)}</span>`;
       else if (ODD.test(ch)) out += `<span class="sp">${ch}</span>`;
       else if (ch === "\t") out += `<span class="tb">\t</span>`;
       else out += esc(ch);
-    }
+    });
     if (trail) out += `<span class="tr">${trail[0]}</span>`;
     if (i < lines.length - 1) out += "\n";
   });
@@ -142,8 +160,13 @@ function renderPlain(str, showHidden) {
 let hlTimer;
 function scheduleHighlight() { clearTimeout(hlTimer); hlTimer = setTimeout(renderHighlights, 60); }
 
+// Marking hidden characters is drawn character by character, so it switches off for very
+// long text instead of freezing the window on every key (review #16).
+const SHOW_HIDDEN_LIMIT = 200000;
 function renderHighlights() {
-  const show = $("showHidden").checked;
+  const tooLong = ta.value.length > SHOW_HIDDEN_LIMIT;
+  const show = $("showHidden").checked && !tooLong;
+  $("showHidden").parentElement.title = tooLong ? "Too much text to mark hidden characters (over 200,000 characters). Smart Clean still removes them." : "";
   const findOn = !$("findbar").hidden && state.ranges.length;
   const hl = $("highlights");
   if (!show && !findOn) { hl.innerHTML = ""; return; }
@@ -171,9 +194,12 @@ function syncBackdrop() {
 // ---------- stats ----------
 let statTimer;
 function scheduleStats() { clearTimeout(statTimer); statTimer = setTimeout(updateStats, 150); }
+let statSeq = 0;
 async function updateStats() {
+  const seq = ++statSeq;
   try {
     const s = await api("/api/stats", { text: ta.value });
+    if (seq !== statSeq) return;  // a newer count is on its way (review #9)
     const n = (v, one, many) => `${v.toLocaleString()} ${v === 1 ? one : many}`;
     $("stWords").textContent = n(s.words, "word", "words");
     $("stChars").textContent = n(s.chars, "character", "characters");
@@ -197,19 +223,22 @@ function findQuery() {
   };
 }
 
-let findTimer;
+let findTimer, findSeq = 0;
 function scheduleFind() { clearTimeout(findTimer); findTimer = setTimeout(runFind, 120); }
 async function runFind(keepCurrent = false) {
   const q = findQuery();
   $("findError").hidden = true;
   if ($("findbar").hidden || !q.find) {
-    state.ranges = []; state.current = -1; state.findCount = 0;
+    findSeq++;
+    state.ranges = []; state.current = -1; state.findCount = 0; state.findSpots = 0;
     $("findCount").textContent = ""; $("findCount").classList.remove("none");
     return renderHighlights();
   }
+  const seq = ++findSeq;
   try {
     const r = await api("/api/find", { text: ta.value, ...q });
-    state.ranges = r.ranges; state.findCount = r.count;
+    if (seq !== findSeq) return;  // a newer search is on its way (review #9)
+    state.ranges = r.ranges; state.findCount = r.count; state.findSpots = r.spots || 0;
     if (!keepCurrent || state.current >= state.ranges.length) {
       const caret = ta.selectionStart;
       const i = state.ranges.findIndex(([s]) => s >= caret);
@@ -225,8 +254,12 @@ async function runFind(keepCurrent = false) {
 
 function updateCount() {
   const c = $("findCount");
-  c.classList.toggle("none", !!$("findInput").value && state.findCount === 0);
-  c.textContent = !$("findInput").value ? "" : state.findCount === 0 ? "no matches"
+  const has = !!$("findInput").value;
+  c.classList.toggle("none", has && state.findCount === 0 && !state.findSpots);
+  // Empty matches (^, $, .*?) have nothing to highlight, but Replace all still inserts
+  // at each spot, so say how many there are (review #12).
+  c.textContent = !has ? "" : state.findCount === 0
+    ? (state.findSpots ? `${state.findSpots.toLocaleString()} spots · Replace all` : "no matches")
     : `${state.current + 1} of ${state.findCount.toLocaleString()}${state.findCount > state.ranges.length ? "+" : ""}`;
 }
 
@@ -234,7 +267,12 @@ function step(dir) {
   if (!state.ranges.length) return;
   state.current = (state.current + dir + state.ranges.length) % state.ranges.length;
   updateCount();
-  renderHighlights();
+  // Move the "current" mark instead of redrawing every highlight (review #16).
+  const marks = $("highlights").querySelectorAll("mark");
+  if (marks.length === state.ranges.length) {
+    $("highlights").querySelector("mark.current")?.classList.remove("current");
+    marks[state.current]?.classList.add("current");
+  } else renderHighlights();
   const cur = $("highlights").querySelector("mark.current");
   if (cur) ta.scrollTop = Math.max(0, cur.offsetTop - ta.clientHeight / 3);
   syncBackdrop();
@@ -245,8 +283,11 @@ async function replaceOne() {
   if (!range) return;
   const [s, e] = range;
   const q = findQuery();
+  const snapshot = ta.value;
   try {
-    const r = await api("/api/replace", { text: ta.value.slice(s, e), ...q, replace: $("replaceInput").value });
+    // once: replace just this match, never a second empty match after it (review #12).
+    const r = await api("/api/replace", { text: ta.value.slice(s, e), ...q, replace: $("replaceInput").value, once: true });
+    if (ta.value !== snapshot) return toast("The text changed, so nothing was replaced. Try again.", true);
     replaceRange(s, e, r.text);
     ta.setSelectionRange(s + r.text.length, s + r.text.length);
     await runFind();
@@ -257,9 +298,11 @@ async function replaceOne() {
 async function replaceAll() {
   const q = findQuery();
   if (!q.find) return;
+  const snapshot = ta.value;
   try {
     const r = await api("/api/replace", { text: ta.value, ...q, replace: $("replaceInput").value });
     if (!r.count) return toast("No matches to replace.");
+    if (ta.value !== snapshot) return toast("The text changed, so nothing was replaced. Try again.", true);
     const top = ta.scrollTop;
     replaceRange(0, ta.value.length, r.text);
     ta.scrollTop = top;
@@ -586,7 +629,8 @@ function wire() {
     $(id).onclick = () => { const b = $(id); b.setAttribute("aria-pressed", String(b.getAttribute("aria-pressed") !== "true")); runFind(); };
   }
   $("findInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); step(e.shiftKey ? -1 : 1); } };
-  $("replaceInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); e.ctrlKey ? replaceAll() : replaceOne(); } };
+  // stopPropagation: Ctrl+Enter here means Replace all, not also Smart Clean (review #10).
+  $("replaceInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); e.ctrlKey ? replaceAll() : replaceOne(); } };
   $("prevMatch").onclick = () => step(-1);
   $("nextMatch").onclick = () => step(1);
   $("replaceOne").onclick = replaceOne;
@@ -628,7 +672,8 @@ function wire() {
     $("setCopyAfter").checked = !!state.settings.copy_after_clean;
     $("setTabWidth").value = state.settings.tab_width || 4;
     $("setQuotes").value = state.settings.smart_quotes || "straight";
-    $("setTheme").value = state.settings.theme === "synthwave" ? "synthwave" : "omarchy";
+    // Without Omarchy's theme files, Rinse shows Synthwave, so the picker says so (review #18).
+    $("setTheme").value = state.settings.theme === "synthwave" || !state.omarchy ? "synthwave" : "omarchy";
     $("setTheme").disabled = !state.omarchy && state.settings.theme !== "synthwave";
     fillModelPicker();
     $("settingsDialog").showModal();
@@ -649,6 +694,11 @@ function wire() {
   $("aiDialog").addEventListener("cancel", (e) => { e.preventDefault(); aiClose(); });
   $("setTabWidth").onchange = (e) => { const v = Math.min(16, Math.max(1, +e.target.value || 4)); saveSettings({ tab_width: v }); ta.style.tabSize = v; };
 
+  // A file or link dropped anywhere but the text box does nothing (it used to replace the
+  // whole page and lose the text, review #5). The window also refuses to navigate away.
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
+
   // drag & drop a text file
   const wrap = $("editorWrap");
   wrap.addEventListener("dragover", (e) => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); $("dropHint").hidden = false; } });
@@ -659,18 +709,21 @@ function wire() {
     if (!f) return;
     e.preventDefault();
     if (f.size > 20e6) return toast("That file is too big (20 MB max).", true);
+    e.stopPropagation();
     setText(await f.text());
     toast(`Opened ${f.name}`);
   });
 
   document.addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();
+    // While a dialog is open, its own fields get the keys, not the editor behind it (review #10).
+    if (document.querySelector("dialog[open]")) return;
     if (e.ctrlKey && k === "enter") { e.preventDefault(); runOp("smart_clean"); }
     else if (e.ctrlKey && e.shiftKey && k === "v") { e.preventDefault(); paste(); }
     else if (e.ctrlKey && e.shiftKey && k === "c") { e.preventDefault(); copyAll(); }
     else if (e.ctrlKey && !e.shiftKey && k === "f") { e.preventDefault(); openFind(false); }
     else if (e.ctrlKey && !e.shiftKey && k === "h") { e.preventDefault(); openFind(true); }
-    else if (k === "escape" && !document.querySelector("dialog[open]")) {
+    else if (k === "escape") {
       if (!$("patterns").hidden) $("patterns").hidden = true;
       else if (!$("findbar").hidden) closeFind();
       else document.body.classList.remove("tools-open");
@@ -694,6 +747,16 @@ function applyTheme() {
 }
 // Called by the window whenever Omarchy switches themes or glass (no polling).
 window.rinseTheme = (t) => { state.omarchy = t; applyTheme(); };
+
+// The neon grid only moves while Rinse is in front: an idle or hidden window doesn't
+// repaint 60 times a second (review #15).
+function syncMotion() {
+  document.documentElement.classList.toggle("still", document.hidden || !document.hasFocus());
+}
+window.addEventListener("focus", syncMotion);
+window.addEventListener("blur", syncMotion);
+document.addEventListener("visibilitychange", syncMotion);
+syncMotion();
 
 // A tiny in-page confirm (browser confirm() dialogs are avoided in the app window).
 function confirmDelete(name) {

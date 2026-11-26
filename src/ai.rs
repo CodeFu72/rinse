@@ -142,23 +142,52 @@ fn run(job: &Mutex<Job>, instruction: &str, text: &str, model: &str) -> Result<(
         ],
     });
     let mut child = Command::new("curl")
-        .args(["-sS", "-N", "--fail-with-body", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-"])
+        .args(["-sS", "-N", "--noproxy", "*", "--fail-with-body", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-"])
         .arg(format!("{HOST}/api/chat"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("curl: {e}"))?;
-    child.stdin.take().unwrap().write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    // Write the request on its own thread so a big request can't deadlock against
+    // curl's output (review #13).
+    let mut stdin = child.stdin.take().unwrap();
+    let payload = body.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
     let stdout = child.stdout.take().unwrap();
     {
         let mut j = job.lock().unwrap();
         if j.cancelled {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("cancelled".into());
         }
         j.child = Some(child);
     }
+    let result = stream(job, stdout);
+    let _ = writer.join();
+    let child = job.lock().unwrap().child.take();
+    if let Some(mut c) = child {
+        if result.is_err() {
+            // Never leave a curl behind (review #13).
+            let _ = c.kill();
+            let _ = c.wait();
+            return result;
+        }
+        let status = c.wait().map_err(|e| e.to_string())?;
+        if !status.success() && !job.lock().unwrap().cancelled {
+            let mut err = String::new();
+            if let Some(mut e) = c.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut e, &mut err);
+            }
+            return Err(format!("The local AI stopped unexpectedly. {}", err.trim()));
+        }
+    }
+    result
+}
+
+/// Reads Ollama's streamed reply into the job.
+fn stream(job: &Mutex<Job>, stdout: std::process::ChildStdout) -> Result<(), String> {
     let mut first = true;
     for line in BufReader::new(stdout).lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -182,30 +211,19 @@ fn run(job: &Mutex<Job>, instruction: &str, text: &str, model: &str) -> Result<(
             break;
         }
     }
-    let child = job.lock().unwrap().child.take();
-    if let Some(mut c) = child {
-        let status = c.wait().map_err(|e| e.to_string())?;
-        if !status.success() && !job.lock().unwrap().cancelled {
-            let mut err = String::new();
-            if let Some(mut e) = c.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut e, &mut err);
-            }
-            return Err(format!("The local AI stopped unexpectedly. {}", err.trim()));
-        }
-    }
     Ok(())
 }
 
 // ---------- server ----------
 
 fn get(path: &str) -> Option<Value> {
-    let out = Command::new("curl").args(["-s", "-m", "3"]).arg(format!("{HOST}{path}")).output().ok()?;
+    let out = Command::new("curl").args(["-s", "--noproxy", "*", "-m", "3"]).arg(format!("{HOST}{path}")).output().ok()?;
     out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
 }
 
 fn post(path: &str, body: &Value) -> Option<Value> {
     let out = Command::new("curl")
-        .args(["-s", "-m", "10", "-X", "POST", "-H", "Content-Type: application/json", "-d"])
+        .args(["-s", "--noproxy", "*", "-m", "10", "-X", "POST", "-H", "Content-Type: application/json", "-d"])
         .arg(body.to_string())
         .arg(format!("{HOST}{path}"))
         .output()
@@ -213,13 +231,11 @@ fn post(path: &str, body: &Value) -> Option<Value> {
     out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
 }
 
+/// The `ollama` program on PATH (review #21: PATH first, and it must be executable).
 fn ollama_bin() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let bundled = home.join(".local/share/formforge/ollama-runtime/bin/ollama");
-    if bundled.is_file() {
-        return Some(bundled);
-    }
-    std::env::var_os("PATH")?.to_str()?.split(':').map(|d| PathBuf::from(d).join("ollama")).find(|p| p.is_file())
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    std::env::var_os("PATH")?.to_str()?.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("ollama")).find(runnable)
 }
 
 /// Same local-only switch FormForge sets: ~/.ollama/server.json disable_ollama_cloud = true.
@@ -258,6 +274,9 @@ fn ensure_server(job: &Mutex<Job>) -> Result<(), String> {
         .map_err(|e| format!("Couldn't start Ollama: {e}"))?;
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(20) {
+        if job.lock().unwrap().cancelled {
+            return Err("cancelled".into());
+        }
         if get("/api/version").is_some() {
             return Ok(());
         }
@@ -289,14 +308,16 @@ fn verify_local_model(model: &str) -> Result<(), String> {
 }
 
 pub fn models() -> Value {
-    let list: Vec<String> = get("/api/tags")
+    let tags = get("/api/tags");
+    let running = tags.is_some();
+    let list: Vec<String> = tags
         .and_then(|t| t["models"].as_array().cloned())
         .unwrap_or_default()
         .iter()
         .filter_map(|m| m["name"].as_str().map(String::from))
         .filter(|n| check_model_name(n).is_ok())
         .collect();
-    json!({ "running": get("/api/version").is_some(), "models": list })
+    json!({ "running": running, "models": list })
 }
 
 // ---------- output cleanup ----------
@@ -334,7 +355,11 @@ fn tidy(raw: &str, original: &str) -> String {
             }
         }
     }
-    let wrapped = |a: char, b: char| s.starts_with(a) && s.ends_with(b) && s.chars().count() > 2 && !original.trim_start().starts_with(a);
+    // Only a single wrapping pair: "Hi," she said. "Bye." keeps its quotes (review #20).
+    let wrapped = |a: char, b: char| {
+        let inner: String = s.chars().skip(1).take(s.chars().count().saturating_sub(2)).collect();
+        s.starts_with(a) && s.ends_with(b) && s.chars().count() > 2 && !original.trim_start().starts_with(a) && !inner.contains(a) && !inner.contains(b)
+    };
     if wrapped('"', '"') || wrapped('“', '”') {
         let mut cs = s.chars();
         cs.next();
@@ -361,6 +386,7 @@ mod tests {
         assert_eq!(tidy("\"Hello.\"", "hello"), "Hello.");
         assert_eq!(tidy("\"Quoted\" stays", "\"quoted\" stays"), "\"Quoted\" stays");
         assert_eq!(tidy("Hi", "hi\n"), "Hi\n");
+        assert_eq!(tidy("\"Hi,\" she said. \"Bye.\"", "hi she said bye"), "\"Hi,\" she said. \"Bye.\"");
         assert_eq!(tidy("Hello,  \n\nThanks.  ", "x"), "Hello,\n\nThanks.");
         assert_eq!(visible("<think>partial"), "");
     }

@@ -59,6 +59,7 @@ body { background: transparent; color: var(--text); font: 14px/1.4 system-ui, "I
   animation: drive 3.6s linear infinite; }
 @keyframes drive { to { background-position: 0 64px, 0 0; } }
 @media (prefers-reduced-motion: reduce) { .grid { animation: none; } }
+html.still .grid { animation-play-state: paused; }
 
 html { background: var(--night); }
 html[data-glass] { background: transparent; }

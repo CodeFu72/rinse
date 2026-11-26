@@ -161,6 +161,24 @@ fn is_emojiish(c: char) -> bool {
     matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F | 0x2194..=0x21FF | 0x2300..=0x23FF)
 }
 
+/// How many hidden characters and odd spaces `text` holds: exactly what Smart Clean
+/// removes or replaces, including a stray zero-width joiner but not one inside an emoji
+/// (review #17: the count and the highlights now agree with the cleaning).
+pub fn hidden_count(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            if c == '\u{200D}' {
+                let prev = i.checked_sub(1).map(|j| chars[j]);
+                return !(prev.is_some_and(is_emojiish) && chars.get(i + 1).copied().is_some_and(is_emojiish));
+            }
+            is_invisible(c) || c == '\r' || is_odd_space(c)
+        })
+        .count()
+}
+
 /// Characters that never belong in pasted text. ZWJ is handled separately (emoji need it).
 pub fn is_invisible(c: char) -> bool {
     matches!(c as u32,
@@ -615,20 +633,21 @@ fn add_line_numbers(text: &str) -> String {
 
 // ---------- sort / reverse ----------
 
-/// Natural, case-insensitive comparison: "item 2" < "item 10".
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    fn chunks(s: &str) -> Vec<(bool, String)> {
-        let mut v: Vec<(bool, String)> = Vec::new();
-        for c in s.to_lowercase().chars() {
-            let d = c.is_ascii_digit();
-            match v.last_mut() {
-                Some((kind, buf)) if *kind == d => buf.push(c),
-                _ => v.push((d, c.to_string())),
-            }
+/// Lowercased runs of digits and non-digits: "Item 10b" → ["item ", "10", "b"].
+fn chunks(s: &str) -> Vec<(bool, String)> {
+    let mut v: Vec<(bool, String)> = Vec::new();
+    for c in s.to_lowercase().chars() {
+        let d = c.is_ascii_digit();
+        match v.last_mut() {
+            Some((kind, buf)) if *kind == d => buf.push(c),
+            _ => v.push((d, c.to_string())),
         }
-        v
     }
-    let (ca, cb) = (chunks(a), chunks(b));
+    v
+}
+
+/// Natural, case-insensitive comparison: "item 2" < "item 10".
+fn cmp_chunks(ca: &[(bool, String)], cb: &[(bool, String)], a: &str, b: &str) -> std::cmp::Ordering {
     for (x, y) in ca.iter().zip(cb.iter()) {
         let ord = if x.0 && y.0 {
             let (xt, yt) = (x.1.trim_start_matches('0'), y.1.trim_start_matches('0'));
@@ -643,10 +662,30 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     ca.len().cmp(&cb.len()).then_with(|| a.cmp(b))
 }
 
+/// A line with its chunks worked out once, for sorting (review #20).
+#[derive(PartialEq, Eq)]
+struct NaturalKey(Vec<(bool, String)>, String);
+impl NaturalKey {
+    fn new(s: &str) -> Self {
+        NaturalKey(chunks(s), s.to_string())
+    }
+}
+impl Ord for NaturalKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_chunks(&self.0, &other.0, &self.1, &other.1)
+    }
+}
+impl PartialOrd for NaturalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 fn sort_lines(text: &str, reverse: bool) -> String {
     let trailing = text.ends_with('\n');
     let mut lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
-    lines.sort_by(|a, b| natural_cmp(a, b));
+    // Each line's sort key is built once, not on every comparison (review #20).
+    lines.sort_by_cached_key(|l| NaturalKey::new(l));
     if reverse {
         lines.reverse();
     }
@@ -659,7 +698,7 @@ fn sort_lines(text: &str, reverse: bool) -> String {
 
 fn sort_words(line: &str) -> String {
     let mut words: Vec<&str> = line.split_whitespace().collect();
-    words.sort_by(|a, b| natural_cmp(a, b));
+    words.sort_by_cached_key(|w| NaturalKey::new(w));
     words.join(" ")
 }
 
@@ -713,7 +752,19 @@ const FLIP: &[(char, char)] = &[
 fn upside_down(text: &str) -> String {
     let lines: Vec<String> = text
         .split('\n')
-        .map(|l| l.chars().rev().map(|c| FLIP.iter().find(|(a, _)| *a == c).map_or(c, |(_, b)| *b)).collect())
+        // Whole graphemes, so accents and emoji stay in one piece (review #20).
+        .map(|l| {
+            l.graphemes(true)
+                .rev()
+                .map(|g| {
+                    let mut cs = g.chars();
+                    match (cs.next(), cs.next()) {
+                        (Some(c), None) => FLIP.iter().find(|(a, _)| *a == c).map_or(c, |(_, b)| *b).to_string(),
+                        _ => g.to_string(),
+                    }
+                })
+                .collect()
+        })
         .collect();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
@@ -737,8 +788,16 @@ fn mirror_line(line: &str) -> String {
         .collect()
 }
 
-static SCRIPT_STYLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<(script|style|head|noscript|template)\b.*?</(script|style|head|noscript|template)\s*>|<!--.*?-->").unwrap());
+// One pattern per element, so <style>…</style> can't run on to a later </head>
+// (Rust's regex can't match an opening tag name to its closing one; review #11).
+// Comments go first; <head> last, after the elements that can sit inside it.
+static SCRIPT_STYLE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let mut v = vec![Regex::new(r"(?s)<!--.*?-->").unwrap()];
+    for tag in ["script", "style", "noscript", "template", "head"] {
+        v.push(Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}\s*>")).unwrap());
+    }
+    v
+});
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<(/?)([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>").unwrap());
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});").unwrap());
 
@@ -773,7 +832,7 @@ const BLOCK_TAGS: &[&str] = &[
 
 fn html_to_text(html: &str) -> String {
     let html = fix_line_breaks(html);
-    let html = SCRIPT_STYLE.replace_all(&html, "");
+    let html = SCRIPT_STYLE.iter().fold(html, |h, re| re.replace_all(&h, "").into_owned());
     // Source line breaks are just whitespace in HTML (outside <pre>, which we keep simple).
     let flattened = html.replace('\n', " ");
     let mut out = String::with_capacity(flattened.len());
@@ -929,6 +988,7 @@ mod tests {
     #[test]
     fn natural_sort() {
         assert_eq!(run("sort_lines", "item 10\nItem 2\nitem 1"), "item 1\nItem 2\nitem 10");
+        assert_eq!(run("sort_words", "b10 a b2"), "a b2 b10");
         assert_eq!(run("reverse_lines", "a\nb\nc\n"), "c\nb\na\n");
     }
 
@@ -943,6 +1003,10 @@ mod tests {
     fn html() {
         let h = "<html><head><title>T</title><style>p{}</style></head><body><h1>Title</h1>\n<p>Fish &amp; chips&nbsp;&#8212; <b>bold</b></p><ul><li>one</li><li>two</li></ul><script>x()</script></body></html>";
         assert_eq!(html_to_text(h), "Title\n\nFish & chips — bold\n\n• one\n• two");
+        // A <style> inside <head> can't end the head early and leak the title (review #11).
+        assert_eq!(html_to_text("<head><style>p{}</style><title>Secret</title></head><body>Hi</body>"), "Hi");
+        // An unclosed <style> no longer swallows everything up to a later </script>.
+        assert!(html_to_text("<style>p{} <p>Keep me</p><script>x()</script>").contains("Keep me"));
     }
 
     #[test]
@@ -952,6 +1016,8 @@ mod tests {
         assert_eq!(run("rot13", "Hello"), "Uryyb");
         assert_eq!(run("emoji_to_text", "hi 😀"), "hi [grinning face]");
         assert_eq!(run("upside_down", "hi"), "ıɥ");
+        // Accents and emoji stay whole (review #20).
+        assert_eq!(run("upside_down", "e\u{301}👍🏽"), "👍🏽e\u{301}");
         assert_eq!(run("mirror", "(ab)"), "(ba)");
     }
 

@@ -24,7 +24,7 @@ It wears your running Omarchy theme and changes with it live. With Omarchy's gla
 On Omarchy (Arch):
 
 ```sh
-omarchy pkg add rust gtk4 webkitgtk-6.0 wl-clipboard
+omarchy pkg add rust base-devel gtk4 webkitgtk-6.0 wl-clipboard libnotify curl
 git clone https://github.com/CodeFu72/rinse && cd rinse && bash scripts/install.sh
 ```
 
@@ -56,7 +56,7 @@ Ctrl+Enter Smart Clean · Ctrl+Shift+V paste · Ctrl+Shift+C copy all · Ctrl+F 
 - `src/find.rs`: find and replace (plain or regex) and the word/character counts.
 - `src/store.rs`: settings and your tasks (`~/.config/rinse/settings.json`), and the Wayland clipboard (`wl-copy`/`wl-paste`).
 - `src/theme.rs`: maps the running Omarchy palette (`~/.local/state/omarchy/current/theme/colors.toml`) onto Rinse's colors, and Ghostty's opacity onto the glass. `main.rs` watches the theme folder and the glassy-windows switch with inotify (no polling) and recolors the window when either changes.
-- `src/server.rs`, `src/main.rs`: the local server, the GTK/WebKit window and the command line. The server answers only requests addressed to `127.0.0.1:<port>`. `main.rs` places the token straight into Rinse's own window, so it is never served in the page.
+- `src/server.rs`, `src/main.rs`: the local server, the GTK/WebKit window and the command line. The server answers only requests addressed to `127.0.0.1:<port>` (or `localhost:<port>`). `main.rs` places the token straight into Rinse's own window, so it is never served in the page.
 - `src/ai.rs`: offline helpers through Ollama on 127.0.0.1, with Ollama's cloud models switched off.
 - `ui/`: `index.html`, `app.js`, `app.css`, fonts and icon, compiled into the binary.
 

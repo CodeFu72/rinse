@@ -16,12 +16,23 @@ pub fn state_dir() -> PathBuf {
     state.join("omarchy/current")
 }
 
+/// The value part of `key = value  # comment`: comment dropped, then the quotes
+/// ("…" or '…') around it (review #18).
+fn value(v: &str) -> &str {
+    let v = v.trim();
+    let v = match v.chars().next() {
+        Some(q @ ('"' | '\'')) => v[1..].split(q).next().unwrap_or(""),
+        _ => v.split(" #").next().unwrap_or(v),
+    };
+    v.trim()
+}
+
 /// `key = "#rrggbb"` and `mode = "dark|light"` lines; everything else is ignored.
 fn parse(text: &str) -> Map<String, Value> {
     let mut out = Map::new();
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
-        let (k, v) = (k.trim(), v.trim().trim_matches('"').trim());
+        let (k, v) = (k.trim(), value(v));
         let hex = v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit());
         if hex || (k == "mode" && (v == "dark" || v == "light")) {
             out.insert(k.to_string(), json!(v.to_ascii_lowercase()));
@@ -74,7 +85,19 @@ pub fn from_palette(text: &str) -> Option<Value> {
     let danger = get("red").unwrap_or_else(|| "#ff4d6d".into());
     let middle = mix(&pink, &orange, 0.5);
     // Dark text on a bright sunset button, white on a dark one.
-    let on_sunset = if luminance(&middle) > 0.35 { mix(&bg, "#000000", 0.5) } else { "#ffffff".into() };
+    let on_sunset = match (luminance(&middle) > 0.35, light) {
+        (true, true) => mix(&fg, "#000000", 0.4),
+        (true, false) => mix(&bg, "#000000", 0.5),
+        _ => "#ffffff".into(),
+    };
+    // On light themes, bright yellow text and a white-chrome logo wash out (review #14).
+    let gold = if light { mix(&gold, &fg, 0.55) } else { gold };
+    let chrome = if light {
+        format!("linear-gradient(180deg, {} 0%, {fg} 45%, {} 55%, {accent} 100%)", mix(&fg, &accent, 0.35), mix(&accent, &fg, 0.3))
+    } else {
+        format!("linear-gradient(180deg, #ffffff 0%, {} 36%, {} 50%, {} 62%, {} 100%)",
+            mix(&fg, "#ffffff", 0.6), mix(&accent, &bg, 0.45), accent, mix(&pink, "#ffffff", 0.6))
+    };
     Some(json!({
         "mode": if light { "light" } else { "dark" },
         "bg": bg,
@@ -102,8 +125,7 @@ pub fn from_palette(text: &str) -> Option<Value> {
             "--muted": mix(&fg, &bg, 0.35),
             "--sunset": format!("linear-gradient(90deg, {pink} 0%, {middle} 45%, {orange} 100%)"),
             "--on-sunset": on_sunset,
-            "--chrome": format!("linear-gradient(180deg, #ffffff 0%, {} 36%, {} 50%, {} 62%, {} 100%)",
-                mix(&fg, "#ffffff", 0.6), mix(&accent, &bg, 0.45), accent, mix(&pink, "#ffffff", 0.6)),
+            "--chrome": chrome,
             "--logo-edge": mix(&pink, &bg, 0.5),
         }
     }))
@@ -122,7 +144,7 @@ pub fn opacity_from(ghostty: &str) -> Option<f64> {
         .lines()
         .filter_map(|l| l.split_once('='))
         .find(|(k, _)| k.trim() == "background-opacity")
-        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        .and_then(|(_, v)| value(v).parse::<f64>().ok())
         .unwrap_or(0.85);
     (value < 1.0).then(|| value.clamp(0.45, 0.95))
 }
@@ -184,6 +206,22 @@ mod tests {
     }
 
     #[test]
+    fn comments_and_single_quotes_are_read() {
+        let t = from_palette("background = '#101010' # night\nforeground = \"#eeeeee\"  # text\naccent = #ff00aa # pink\n").unwrap();
+        assert_eq!(t["bg"], "#101010");
+        assert_eq!(t["vars"]["--teal"], "#ff00aa");
+    }
+
+    #[test]
+    fn light_themes_keep_readable_accents() {
+        let light = "mode = \"light\"\nbackground = \"#fbf1c7\"\nforeground = \"#3c3836\"\naccent = \"#076678\"\nyellow = \"#ffd75f\"\norange = \"#ffaf00\"\nmagenta = \"#ff87af\"\n";
+        let v = &from_palette(light).unwrap()["vars"];
+        assert!(luminance(v["--gold"].as_str().unwrap()) < 0.35, "gold text must be dark enough on cream");
+        assert!(luminance(v["--on-sunset"].as_str().unwrap()) < 0.1, "button text must be dark on a bright button");
+        assert!(!v["--chrome"].as_str().unwrap().contains("#ffffff"));
+    }
+
+    #[test]
     fn light_themes_are_detected_by_mode_or_brightness() {
         let light = "mode = \"light\"\nbackground = \"#fbf1c7\"\nforeground = \"#3c3836\"\naccent = \"#076678\"\n";
         assert_eq!(from_palette(light).unwrap()["vars"]["color-scheme"], "light");
@@ -197,6 +235,7 @@ mod tests {
         assert_eq!(opacity_from("background-opacity = 1\n"), None);
         assert_eq!(opacity_from("background-opacity = 0.1\n"), Some(0.45));
         assert_eq!(opacity_from(""), Some(0.85));
+        assert_eq!(opacity_from("background-opacity = 0.8 # glass\n"), Some(0.8));
         let g = with_glass(from_palette(DARK).unwrap(), 0.65);
         assert_eq!(g["glass"], 0.65);
         assert!(g["vars"]["--sky-b"].as_str().unwrap().ends_with("0.5)"));

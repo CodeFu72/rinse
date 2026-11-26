@@ -1,6 +1,6 @@
 [package]
 name = "rinse"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Paste, rinse, copy: a text cleaner for Omarchy that wears your theme."
 
