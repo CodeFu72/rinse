@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rinse</title>
+<link rel="icon" href="/rinse.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="sky" aria-hidden="true"><div class="sun"></div><div class="grid"></div></div>
+
+<header class="top">
+  <button class="ghost icon-btn tools-toggle" id="toolsToggle" title="Show tools" aria-label="Show tools">☰</button>
+  <div class="brand">
+    <div class="logo">RINSE</div>
+    <div class="tagline">paste · rinse · copy</div>
+  </div>
+  <div class="actions">
+    <button class="neon-teal" id="pasteBtn" title="Paste at the cursor; fills the box when it is empty (Ctrl+Shift+V)">Paste</button>
+    <button class="sunset" id="cleanBtn" title="Smart Clean (Ctrl+Enter)">✨ Smart Clean</button>
+    <button id="compactBtn" title="Smart Clean, rejoin wrapped lines, drop blank lines">Compact</button>
+    <button class="neon-teal" id="copyBtn" title="Copy everything (Ctrl+Shift+C)">Copy</button>
+    <button class="ghost" id="clipBtn" title="Smart Clean the clipboard directly, without touching this window">Rinse clipboard</button>
+    <span class="sep"></span>
+    <button class="ghost icon-btn" id="undoBtn" title="Undo (Ctrl+Z)" aria-label="Undo">↶</button>
+    <button class="ghost icon-btn" id="redoBtn" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
+    <button class="ghost icon-btn" id="findBtn" title="Find & Replace (Ctrl+F)" aria-label="Find and replace">⌕</button>
+    <button class="ghost icon-btn" id="clearBtn" title="Clear the text" aria-label="Clear">⌫</button>
+    <button class="ghost icon-btn" id="settingsBtn" title="Settings" aria-label="Settings">⚙</button>
+  </div>
+</header>
+
+<main class="body">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-search"><input id="toolFilter" type="search" placeholder="Filter tools…" aria-label="Filter tools"></div>
+    <div class="tools" id="tools"></div>
+  </aside>
+
+  <section class="workspace">
+    <div class="findbar" id="findbar" hidden>
+      <div class="find-row">
+        <input id="findInput" placeholder="Find" spellcheck="false" aria-label="Find">
+        <span class="count" id="findCount"></span>
+        <button class="toggle small" id="caseToggle" title="Match case" aria-pressed="false">Aa</button>
+        <button class="toggle small" id="wordToggle" title="Whole words" aria-pressed="false">W</button>
+        <button class="toggle small" id="regexToggle" title="Regular expression" aria-pressed="false">.*</button>
+        <button class="small ghost" id="patternsBtn" title="Common patterns">Patterns ▾</button>
+        <button class="small ghost icon-btn" id="prevMatch" title="Previous (Shift+Enter)" aria-label="Previous match">↑</button>
+        <button class="small ghost icon-btn" id="nextMatch" title="Next (Enter)" aria-label="Next match">↓</button>
+      </div>
+      <div class="find-row">
+        <input id="replaceInput" placeholder="Replace with" spellcheck="false" aria-label="Replace with">
+        <button class="small" id="replaceOne">Replace</button>
+        <button class="small sunset" id="replaceAll">Replace all</button>
+        <button class="small ghost icon-btn" id="closeFind" title="Close (Esc)" aria-label="Close find">✕</button>
+      </div>
+      <div class="find-error" id="findError" hidden></div>
+      <div class="patterns" id="patterns" hidden></div>
+    </div>
+
+    <div class="editor" id="editorWrap">
+      <div class="backdrop" id="backdrop" aria-hidden="true"><div class="hl" id="highlights"></div></div>
+      <textarea id="text" spellcheck="false" autocomplete="off"
+        placeholder="Paste anything here (Ctrl+V), or press Paste. Then Smart Clean, or pick any tool."></textarea>
+      <div class="drop-hint" id="dropHint" hidden>Drop a text file to open it</div>
+    </div>
+
+    <footer class="status">
+      <span id="stWords">0 words</span>
+      <span id="stChars">0 characters</span>
+      <span id="stLines" class="wide">0 lines</span>
+      <span id="stParas" class="wide">0 paragraphs</span>
+      <span id="stRead" class="wide"></span>
+      <span class="grow"></span>
+      <button class="small ghost hidden-badge" id="hiddenBadge" hidden title="Click to remove them"></button>
+      <label class="switch" title="Highlight hidden characters, odd spaces and tabs">
+        <input type="checkbox" id="showHidden"> <span>Show hidden</span>
+      </label>
+    </footer>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<dialog id="taskDialog" class="dialog">
+  <form method="dialog" id="taskForm">
+    <h2 id="taskTitle">New task</h2>
+    <label class="field">Name <input id="taskName" required placeholder="e.g. Email → Obsidian"></label>
+    <div class="steps-head">Steps <span class="muted">run top to bottom</span></div>
+    <ol class="steps" id="taskSteps"></ol>
+    <div class="add-step">
+      <select id="stepPicker" aria-label="Operation to add"></select>
+      <button type="button" class="small neon-teal" id="addStep">+ Add step</button>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="ghost danger" id="deleteTask">Delete</button>
+      <span class="grow"></span>
+      <button type="button" class="ghost" id="cancelTask">Cancel</button>
+      <button type="submit" class="sunset" id="saveTask">Save task</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="aiDialog" class="dialog ai-dialog">
+  <div class="ai-head">
+    <h2 id="aiTitle">AI</h2>
+    <span class="ai-status" id="aiStatus"><span class="spinner" id="aiSpinner"></span><span id="aiStatusText"></span></span>
+  </div>
+  <div class="ai-panes">
+    <div class="ai-pane"><div class="pane-label">Before</div><div class="pane-text" id="aiBefore"></div></div>
+    <div class="ai-pane after"><div class="pane-label">After · <span class="muted">written on this laptop, nothing leaves it</span></div><div class="pane-text" id="aiAfter"></div></div>
+  </div>
+  <div class="find-error" id="aiError" hidden></div>
+  <div class="dialog-actions">
+    <button type="button" class="ghost" id="aiStop">Stop</button>
+    <span class="grow"></span>
+    <button type="button" class="ghost" id="aiDiscard">Discard</button>
+    <button type="button" class="sunset" id="aiKeep" disabled>Keep</button>
+  </div>
+</dialog>
+
+<dialog id="settingsDialog" class="dialog">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <label class="check"><input type="checkbox" id="setAutoClean"> Smart Clean automatically when I press Paste</label>
+    <label class="check"><input type="checkbox" id="setCopyAfter"> Copy to the clipboard after every clean</label>
+    <label class="field inline">Quotes in Smart Clean
+      <select id="setQuotes" class="plain">
+        <option value="straight">Make them straight " ' (best for notes, code, forms)</option>
+        <option value="keep">Leave them as they are</option>
+        <option value="curly">Make them curly “ ” ’ (best for polished writing)</option>
+      </select></label>
+    <label class="field inline">Look
+      <select id="setTheme" class="plain">
+        <option value="omarchy">Omarchy theme (follows your desktop, frosted glass when glassy windows are on)</option>
+        <option value="synthwave">Synthwave (Rinse's own sunset)</option>
+      </select>
+    </label>
+    <label class="field inline">Tab width <input type="number" id="setTabWidth" min="1" max="16"></label>
+    <label class="field inline">AI model <select id="setModel" class="plain"></select></label>
+    <div class="note" id="modelNote"></div>
+    <div class="help">
+      <h3>Clean the clipboard from anywhere</h3>
+      <p><code>rinse clip</code> Smart Cleans whatever is on the clipboard, with no window. Give it a task or tool name to run
+        that instead, for example <code>rinse clip "Email → Obsidian"</code>. Bind it to a key in Hyprland (for example <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>) to run it from anywhere.</p>
+      <h3>Keys</h3>
+      <p><kbd>Ctrl</kbd>+<kbd>Enter</kbd> Smart Clean · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> Paste ·
+        <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> Copy all · <kbd>Ctrl</kbd>+<kbd>F</kbd> Find ·
+        <kbd>Ctrl</kbd>+<kbd>H</kbd> Replace · <kbd>Ctrl</kbd>+<kbd>Z</kbd> Undo</p>
+      <p>With text selected, tools only change the selection.</p>
+    </div>
+    <div class="dialog-actions"><span class="grow"></span><button class="sunset" value="ok">Done</button></div>
+  </form>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

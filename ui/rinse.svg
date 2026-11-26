@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#12051f"/>
+      <stop offset="1" stop-color="#3d0f45"/>
+    </linearGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d9fbff"/>
+      <stop offset=".45" stop-color="#2de2e6"/>
+      <stop offset="1" stop-color="#9d4dff"/>
+    </linearGradient>
+    <linearGradient id="sun" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff2e88"/>
+      <stop offset=".5" stop-color="#ff5f6d"/>
+      <stop offset="1" stop-color="#ff9e3d"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="dropClip"><path d="M64 14 C64 14 30 54 30 78 a34 34 0 0 0 68 0 C98 54 64 14 64 14Z"/></clipPath>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <g stroke="#ff2e88" stroke-opacity=".45" stroke-width="1.5">
+    <path d="M8 104 H120 M4 114 H124 M14 96 H114"/>
+    <path d="M64 92 V128 M44 92 L30 128 M84 92 L98 128 M24 92 L0 124 M104 92 L128 124"/>
+  </g>
+  <g filter="url(#glow)">
+    <path d="M64 14 C64 14 30 54 30 78 a34 34 0 0 0 68 0 C98 54 64 14 64 14Z" fill="url(#drop)" stroke="#d9fbff" stroke-width="2"/>
+    <g clip-path="url(#dropClip)">
+      <rect x="20" y="84" width="88" height="7" fill="url(#sun)"/>
+      <rect x="20" y="96" width="88" height="5" fill="url(#sun)" opacity=".8"/>
+    </g>
+    <path d="M47 64 C47 56 52 48 56 43" stroke="#ffffff" stroke-width="5" stroke-linecap="round" fill="none" opacity=".85"/>
+  </g>
+</svg>
