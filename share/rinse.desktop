@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rinse
+Comment=Clean the junk you can't see out of pasted text
+Comment[da]=Fjern det skjulte rod fra indsat tekst
+Exec=rinse %f
+Icon=rinse
+Terminal=false
+Categories=Utility;TextTools;
+Keywords=text;clean;clipboard;paste;invisible;whitespace;quotes;
+StartupWMClass=rinse
