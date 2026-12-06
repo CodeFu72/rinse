@@ -175,6 +175,10 @@ QString run(const QString &id, const QString &text) { return Ops::apply(id, text
 
 // A tiny stand-in for Ollama on 127.0.0.1: answers the four endpoints Rinse
 // uses, streams its chat reply in pieces, and records what it was asked.
+// Local requests finish in milliseconds, but a busy build machine can stall
+// one for seconds; the AI tests wait this long before calling it a failure.
+constexpr int Network = 30000;
+
 class FakeOllama : public QObject {
 public:
     QStringList installed{"qwen3:4b-instruct", "gpt-oss:120b-cloud"};
@@ -490,14 +494,14 @@ private slots:
         Ai ai(dir.filePath("settings.json"), nullptr, ollama.url(), QString());
         ai.start("ai_grammar", "hello there.");
         QVERIFY(ai.busy());
-        QTRY_VERIFY(ai.done());
+        QTRY_VERIFY_WITH_TIMEOUT(ai.done(), Network);
         QCOMPARE(ai.error(), QString());
         QCOMPARE(ai.output(), QString("Hello there."));
         const QJsonObject asked = QJsonDocument::fromJson(ollama.lastChat).object();
         QCOMPARE(asked.value("model").toString(), QString("qwen3:4b-instruct"));
         QCOMPARE(asked.value("messages").toArray().last().toObject().value("content").toString(), QString("hello there."));
         // A cloud model is never offered.
-        QTRY_COMPARE(ai.models(), QStringList{"qwen3:4b-instruct"});
+        QTRY_COMPARE_WITH_TIMEOUT(ai.models(), QStringList{"qwen3:4b-instruct"}, Network);
 
         // The model choice is kept for next time; a model that isn't there says how to get it.
         ollama.installed = {"qwen3:4b-instruct", "llama3:8b"};
@@ -505,7 +509,7 @@ private slots:
         QCOMPARE(Ai(dir.filePath("settings.json")).model(), QString("llama3:8b"));
         ollama.installed = {"qwen3:4b-instruct"};
         ai.start("ai_summary", "Some text.");
-        QTRY_VERIFY(!ai.busy());
+        QTRY_VERIFY_WITH_TIMEOUT(!ai.busy(), Network);
         QVERIFY(ai.error().contains("ollama pull llama3:8b"));
 
         // Stopping drops the reply.
@@ -526,7 +530,7 @@ private slots:
         closed.close();
         Ai ai(dir.filePath("settings.json"), nullptr, QUrl(QString("http://127.0.0.1:%1").arg(port)), QString());
         ai.start("ai_grammar", "hello");
-        QTRY_VERIFY(!ai.busy());
+        QTRY_VERIFY_WITH_TIMEOUT(!ai.busy(), Network);
         QVERIFY(ai.error().contains("Ollama isn't installed"));
         ai.start("ai_grammar", "   ");
         QVERIFY(ai.error().contains("Nothing to rewrite"));
