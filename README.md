@@ -2,7 +2,7 @@
 
 **Paste, rinse, copy.** Rinse cleans the junk you can't see out of pasted text: zero-width spaces, non-breaking spaces, stray direction marks, smart quotes where you wanted straight ones, the bars terminals and chat apps put in front of quoted lines, double spaces and extra blank lines. Then copy the clean text back out.
 
-It's built the way Omarchy's own apps are (C++ and Qt Quick, one window, keyboard first), and it follows your Omarchy theme and language live.
+It's built the way Omarchy's own apps are (C++ and Qt Quick, one window, keyboard first), and it follows your Omarchy theme and language live, in all 49 of Omarchy's languages.
 
 ![Rinse in Tokyo Night with Show hidden on, marking five hidden characters in a made-up email](docs/screenshot.png)
 
@@ -66,6 +66,7 @@ Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland) and `wl-cl
 - `src/cli.{h,cpp}`: the commands that need no window.
 - `src/Main.qml`, `src/TaskDialog.qml`, `src/AiReview.qml`: the window, the task editor, and the AI's before-and-after view.
 - `scripts/update-en-catalog.py`: rebuilds `src/i18n/en.json` from the strings in the code.
+- `scripts/i18n-sync.py`: fills the other 49 catalogs for new or changed strings and checks every placeholder and plural form (`pending`, `translate all`).
 - `src/theme.*`, `src/translator.*`: follow the Omarchy theme and language (shared with every Omarchy app).
 
 ## Credit
