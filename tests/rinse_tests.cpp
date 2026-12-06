@@ -21,6 +21,7 @@
 #include <QtTest>
 
 #include "ai.h"
+#include "settings.h"
 #include "backend.h"
 #include "ops.h"
 #include "theme.h"
@@ -413,16 +414,46 @@ private slots:
         QCOMPARE(Backend::runSteps("x", {QVariantMap{{"op", "nope"}}}, {}, &error), QString("x"));
         QVERIFY(!error.isEmpty());
 
-        QVERIFY(backend.saveTask(-1, "Shout", {QVariantMap{{"op", "upper_case"}}}));
-        QVERIFY(!backend.saveTask(-1, "shout", {QVariantMap{{"op", "lower_case"}}}));  // the name is taken
-        QVERIFY(!backend.saveTask(-1, "  ", {QVariantMap{{"op", "lower_case"}}}));
-        QVERIFY(!backend.saveTask(-1, "Empty", {}));
+        QCOMPARE(backend.saveTask(-1, "Shout", {QVariantMap{{"op", "upper_case"}}}), QString());
+        QVERIFY(!backend.saveTask(-1, "shout", {QVariantMap{{"op", "lower_case"}}}).isEmpty());  // the name is taken
+        QVERIFY(!backend.saveTask(-1, "  ", {QVariantMap{{"op", "lower_case"}}}).isEmpty());
+        QVERIFY(!backend.saveTask(-1, "Empty", {}).isEmpty());
         QCOMPARE(Backend(path).tasks().size(), 4);
         backend.deleteTask(0);
         const Backend reread(path);
         QCOMPARE(reread.tasks().size(), 3);
         QCOMPARE(reread.taskIndex("Email → Obsidian"), -1);
         QCOMPARE(reread.taskIndex("Shout"), 2);
+    }
+
+    void settingsThatCantBeReadAreLeftAlone() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("settings.json");
+        QVERIFY(write(path, "{\"tasks\": [], \"smart_quotes\": \"curly\"}"));
+        QVERIFY(QFile::setPermissions(path, QFileDevice::WriteOwner));
+        QVERIFY(!Settings::save(path, "tab_width", 2));
+        QVERIFY(QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        QCOMPARE(Settings::read(path).value("smart_quotes").toString(), QString("curly"));
+    }
+
+    void reviewFixes() {
+        // Quotes just inside other quotes open, too.
+        QCOMPARE(run("quotes_curly", "\"'Hello'\""), QString("“‘Hello’”"));
+        QCOMPARE(run("quotes_curly", "'\"Hello\"'"), QString("‘“Hello”’"));
+        QCOMPARE(run("quotes_curly", "“‘Hello’”"), QString("“‘Hello’”"));
+        QCOMPARE(run("quotes_curly", "don't \"go\""), QString("don’t “go”"));
+        // A doctype isn't text.
+        QCOMPARE(run("html_to_text", "<!DOCTYPE html>\n<p>Hi</p>").trimmed(), QString("Hi"));
+        // Punctuation outside a closing bracket.
+        QCOMPARE(run("extract_links", "(see https://example.com/foo.)"), QString("https://example.com/foo"));
+        // Persian keeps the non-joiner between letters; English loses it.
+        const QString persian = QString::fromUtf8("می\u200Cخواهم");
+        QCOMPARE(run("remove_invisible", persian), persian);
+        QCOMPARE(Ops::hiddenCount(persian), 0);
+        QCOMPARE(run("remove_invisible", QString::fromUtf8("ab\u200Ccd")), QString("abcd"));
+        // $10 is group 1 and a 0 when there's no group 10.
+        const auto m = QRegularExpression("(\\d+)").match("5");
+        QCOMPARE(Backend::expandReplacement(m, "$10", true), QString("50"));
     }
 
     void unreadableSettingsAreSetAside() {
@@ -763,14 +794,24 @@ private slots:
         QCOMPARE(backend.replaceAll("0"), 3);
         QCOMPARE(backend.text(), QString("Hell0 w0rld and \"m0re\""));
         QCOMPARE(backend.matchCount(), 0);
+        // An expression that only matches empty strings finds nothing and replaces nothing.
+        backend.setFindRegex(true);
+        backend.setFindText("x?");
+        QCOMPARE(backend.matchCount(), 0);
+        QCOMPARE(backend.replaceAll("!"), 0);
+        QCOMPARE(backend.text(), QString("Hell0 w0rld and \"m0re\""));
+        backend.setFindRegex(false);
         QTest::keyClick(window, Qt::Key_Escape);
         QVERIFY(!findBar->isVisible());
 
-        // A tool on a selection changes only the selection.
-        QVERIFY(QMetaObject::invokeMethod(item(window->contentItem(), "editor"), "select", Q_ARG(int, 0), Q_ARG(int, 5)));
-        const QVariantMap result = backend.applyTool("upper_case", 0, 5);
-        QVERIFY(result.value("changed").toBool());
+        // A tool on a selection changes only the selection, and the
+        // selection stays, so a second tool works on the same words.
+        QQuickItem *editor = item(window->contentItem(), "editor");
+        QVERIFY(QMetaObject::invokeMethod(editor, "select", Q_ARG(int, 0), Q_ARG(int, 5)));
+        QVERIFY(QMetaObject::invokeMethod(window, "runTool", Q_ARG(QVariant, "upper_case"), Q_ARG(QVariant, "UPPERCASE")));
         QCOMPARE(backend.text(), QString("HELL0 w0rld and \"m0re\""));
+        QCOMPARE(editor->property("selectionStart").toInt(), 0);
+        QCOMPARE(editor->property("selectionEnd").toInt(), 5);
 
         // The task editor opens on a saved task with its steps, and the
         // window's own keys rest while it's open.
@@ -808,7 +849,7 @@ private slots:
 
     void commandLineRunsTools() {
         // The binary itself, with no display: `rinse run` and `rinse ops`.
-        const QString binary = QFINDTESTDATA("../build/rinse");
+        const QString binary = QCoreApplication::applicationDirPath() + "/rinse";
         QVERIFY2(!binary.isEmpty(), "build/rinse not found");
         QProcess process;
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();

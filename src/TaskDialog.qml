@@ -40,7 +40,7 @@ Dialog {
         const task = taskIndex >= 0 ? backend.tasks[taskIndex] : null
         nameField.text = task ? task.name : ""
         // A copy, so Cancel leaves the saved task as it was.
-        steps = task ? JSON.parse(JSON.stringify(task.steps)) : []
+        steps = task ? JSON.parse(JSON.stringify(task.steps || [])) : []
         problem = ""
         open()
     }
@@ -56,11 +56,12 @@ Dialog {
     }
 
     function save() {
-        if (backend.saveTask(index, nameField.text, steps)) {
+        const error = backend.saveTask(index, nameField.text, steps)
+        if (error === "") {
             said(qsTr("Saved “%1”").arg(nameField.text.trim()))
             close()
         } else {
-            problem = qsTr("Give the task a name no other task has, and at least one step.")
+            problem = error
         }
     }
 

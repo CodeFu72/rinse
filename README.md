@@ -6,7 +6,7 @@ It's built the way Omarchy's own apps are (C++ and Qt Quick, one window, keyboar
 
 ![Rinse in Tokyo Night with Show hidden on, marking five hidden characters in a made-up email](docs/screenshot.png)
 
-- **✨ Smart Clean** (Ctrl+Enter) does the usual fixes in one go. **Compact** also rejoins wrapped lines.
+- **✨ Smart Clean** (Ctrl+Enter) does the usual fixes in one go. **Compact** also rejoins wrapped lines and drops blank lines.
 - **55 tools** in the sidebar: spaces and lines, quotes and punctuation, case, sort, remove, add, convert (HTML to text, URL encode and decode, emoji to words) and extract (links, emails, phone numbers). With text selected, a tool changes only the selection. One Ctrl+Z undoes any tool.
 - **Show hidden** marks invisible characters and odd spaces right in the text, and the status line counts them.
 - **Find and replace** with plain text or regular expressions (`$1` for a group).
@@ -20,7 +20,7 @@ It's built the way Omarchy's own apps are (C++ and Qt Quick, one window, keyboar
 |---|---|
 | Ctrl+Enter | Smart Clean |
 | Ctrl+Shift+Enter | Clean & Compact |
-| Ctrl+V | Paste at the cursor |
+| Ctrl+V or Ctrl+Shift+V | Paste at the cursor |
 | Ctrl+Shift+C | Copy all the text |
 | Ctrl+Shift+H | Show or hide hidden characters |
 | Ctrl+K | Find a tool; Enter runs it |
@@ -55,7 +55,7 @@ bin/test      # build, then run the tests offscreen
 cmake --install build --prefix ~/.local   # put it in the app launcher
 ```
 
-Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland) and `wl-clipboard` for `rinse clip`. The AI helpers need `ollama` and a model: `omarchy pkg add ollama`, then `ollama pull qwen3:4b-instruct`.
+Needs `cmake`, a C++ compiler, Qt 6 (base, declarative, svg, wayland) and `wl-clipboard` and `libnotify` for `rinse clip`. The AI helpers need `ollama` and a model: `omarchy pkg add ollama`, then `ollama pull qwen3:4b-instruct`.
 
 ## Layout
 

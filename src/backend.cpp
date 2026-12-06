@@ -228,9 +228,11 @@ void Backend::setQuoteMode(const QString &mode) {
     emit quoteModeChanged();
 }
 
-void Backend::saveSetting(const QString &key, const QJsonValue &value) {
-    if (!Settings::save(m_settingsPath, key, value))
-        emit problem(tr("Couldn't save the settings in %1").arg(m_settingsPath));
+bool Backend::saveSetting(const QString &key, const QJsonValue &value) {
+    if (Settings::save(m_settingsPath, key, value))
+        return true;
+    emit problem(tr("Couldn't save the settings in %1").arg(m_settingsPath));
+    return false;
 }
 
 void Backend::setShowHidden(bool on) {
@@ -421,18 +423,24 @@ QVariantMap Backend::applyTask(int index, int selectionStart, int selectionEnd) 
                      [&](const QString &t, QString *error) { return runSteps(t, steps, m_options, error); });
 }
 
-bool Backend::saveTask(int index, const QString &name, const QVariantList &steps) {
+QString Backend::saveTask(int index, const QString &name, const QVariantList &steps) {
     const QString trimmed = name.trimmed();
     const int same = taskIndex(trimmed);
     if (trimmed.isEmpty() || steps.isEmpty() || (same >= 0 && same != index))
-        return false;
+        return tr("Give the task a name no other task has, and at least one step.");
     const QVariantMap task{{"name", trimmed}, {"steps", steps}};
+    const QVariantList before = m_tasks;
     if (index >= 0 && index < m_tasks.size())
         m_tasks[index] = task;
     else
         m_tasks.append(task);
-    saveTasks();
-    return true;
+    if (!saveTasks()) {
+        // Not saved means not kept: the list matches what's on disk.
+        m_tasks = before;
+        emit tasksChanged();
+        return tr("Couldn't save the settings in %1").arg(m_settingsPath);
+    }
+    return {};
 }
 
 void Backend::deleteTask(int index) {
@@ -442,9 +450,10 @@ void Backend::deleteTask(int index) {
     saveTasks();
 }
 
-void Backend::saveTasks() {
-    saveSetting("tasks", QJsonArray::fromVariantList(m_tasks));
+bool Backend::saveTasks() {
+    const bool saved = saveSetting("tasks", QJsonArray::fromVariantList(m_tasks));
     emit tasksChanged();
+    return saved;
 }
 
 QString Backend::textRange(int start, int end) const {
@@ -518,12 +527,18 @@ QString Backend::expandReplacement(const QRegularExpressionMatch &match, const Q
         if (next == '$') {
             out += '$';
             ++i;
-        } else if (next.isDigit()) {
-            qsizetype j = i + 1;
-            while (j < with.size() && with.at(j).isDigit() && j - i <= 2)
-                ++j;
-            out += match.captured(with.mid(i + 1, j - i - 1).toInt());
-            i = j - 1;
+        } else if (next >= '0' && next <= '9') {
+            // $10 is group 10 only when there is one; otherwise group 1 and a 0.
+            int n = next.unicode() - '0';
+            ++i;
+            if (i + 1 < with.size() && with.at(i + 1) >= '0' && with.at(i + 1) <= '9') {
+                const int two = n * 10 + (with.at(i + 1).unicode() - '0');
+                if (two <= match.lastCapturedIndex()) {
+                    n = two;
+                    ++i;
+                }
+            }
+            out += match.captured(n);
         } else if (next == '{' && with.indexOf('}', i + 2) > 0) {
             const qsizetype close = with.indexOf('}', i + 2);
             const QString name = with.mid(i + 2, close - i - 2);
@@ -560,6 +575,9 @@ int Backend::replaceAll(const QString &with) {
     int count = 0;
     for (auto it = re.globalMatch(all); it.hasNext();) {
         const auto m = it.next();
+        // Empty matches aren't counted or shown by Find, so they aren't replaced either.
+        if (m.capturedLength() == 0)
+            continue;
         out += all.mid(last, m.capturedStart() - last);
         out += expandReplacement(m, with, m_findRegex);
         last = m.capturedEnd();

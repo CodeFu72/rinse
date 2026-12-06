@@ -102,7 +102,7 @@ public:
     Q_INVOKABLE QVariantMap applyTask(int index, int selectionStart, int selectionEnd);
     // Saves a task as new (index -1) or over the one at index. Returns false
     // when the name is empty, taken by another task, or there are no steps.
-    Q_INVOKABLE bool saveTask(int index, const QString &name, const QVariantList &steps);
+    Q_INVOKABLE QString saveTask(int index, const QString &name, const QVariantList &steps);
     Q_INVOKABLE void deleteTask(int index);
     // The raw text in [start, end), for the AI's before pane.
     Q_INVOKABLE QString textRange(int start, int end) const;
@@ -146,11 +146,11 @@ private:
     void refresh();
     void repaint();
     void refind();
-    void saveSetting(const QString &key, const QJsonValue &value);
+    bool saveSetting(const QString &key, const QJsonValue &value);
     QRegularExpression pattern(QString *error) const;
     QVariantMap transform(int selectionStart, int selectionEnd,
                           const std::function<QString(const QString &, QString *)> &change);
-    void saveTasks();
+    bool saveTasks();
 
     QString m_settingsPath;
     Ops::Options m_options;

@@ -27,7 +27,9 @@ ApplicationWindow {
     property bool replaceOpen: false
     property string status: ""
     // The window's own keys rest while a dialog has the keyboard.
-    readonly property bool dialogOpen: taskDialog.active || aiDialog.opened
+    readonly property bool dialogOpen: taskDialog.active || aiDialog.opened || help.opened
+    // Undo and paste belong to whichever field is being typed in.
+    readonly property bool inField: findField.activeFocus || replaceField.activeFocus || toolFilter.activeFocus
 
     // The marks follow the theme: hidden characters in its red, matches in its accent.
     Binding { target: backend; property: "hiddenColor"; value: Qt.alpha(win.warning, 0.5) }
@@ -45,8 +47,9 @@ ApplicationWindow {
 
     function runTool(id, label) {
         const hiddenBefore = backend.hidden
-        const result = backend.applyTool(id, editor.selectionStart, editor.selectionEnd)
+        // Noted first: the edit collapses the editor's selection.
         const hadSelection = editor.selectionStart !== editor.selectionEnd
+        const result = backend.applyTool(id, editor.selectionStart, editor.selectionEnd)
         if (result.error) {
             say(result.error)
             return
@@ -73,8 +76,8 @@ ApplicationWindow {
     }
 
     function runTask(index, label) {
-        const result = backend.applyTask(index, editor.selectionStart, editor.selectionEnd)
         const hadSelection = editor.selectionStart !== editor.selectionEnd
+        const result = backend.applyTask(index, editor.selectionStart, editor.selectionEnd)
         if (result.error)
             say(result.error)
         else if (!result.changed)
@@ -122,8 +125,10 @@ ApplicationWindow {
     function openFind(withReplace) {
         findOpen = true
         replaceOpen = withReplace
-        if (editor.selectedText !== "" && editor.selectedText.indexOf("\u2029") < 0)
-            findField.text = editor.selectedText
+        // From the document itself: selectedText turns non-breaking spaces into spaces.
+        const picked = backend.textRange(editor.selectionStart, editor.selectionEnd)
+        if (picked !== "" && picked.indexOf("\n") < 0)
+            findField.text = picked
         backend.findText = findField.text
         findField.forceActiveFocus()
         findField.selectAll()
@@ -156,7 +161,7 @@ ApplicationWindow {
     // letter away from typing.
     Shortcut { sequence: "Ctrl+Return"; enabled: !win.dialogOpen; onActivated: win.smartClean() }
     Shortcut { sequence: "Ctrl+Shift+Return"; enabled: !win.dialogOpen; onActivated: win.compact() }
-    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !win.dialogOpen; onActivated: win.paste() }
+    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !win.dialogOpen && !win.inField; onActivated: win.paste() }
     Shortcut { sequence: "Ctrl+Shift+C"; enabled: !win.dialogOpen; onActivated: win.copyAll() }
     Shortcut { sequence: "Ctrl+F"; enabled: !win.dialogOpen; onActivated: win.openFind(false) }
     Shortcut { sequence: "Ctrl+H"; enabled: !win.dialogOpen; onActivated: win.openFind(true) }
@@ -176,8 +181,8 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+W"; onActivated: win.close() }
     // The editor undoes on its own while it has the keyboard; these reach it
     // from the sidebar or the find bar too.
-    Shortcut { sequences: [StandardKey.Undo]; enabled: !win.dialogOpen; onActivated: editor.undo() }
-    Shortcut { sequences: [StandardKey.Redo, "Ctrl+Shift+Z"]; enabled: !win.dialogOpen; onActivated: editor.redo() }
+    Shortcut { sequences: [StandardKey.Undo]; enabled: !win.dialogOpen && !win.inField; onActivated: editor.undo() }
+    Shortcut { sequences: [StandardKey.Redo, "Ctrl+Shift+Z"]; enabled: !win.dialogOpen && !win.inField; onActivated: editor.redo() }
 
     Timer { id: statusTimer; interval: 4500; onTriggered: win.status = "" }
 
@@ -197,10 +202,20 @@ ApplicationWindow {
                 color: win.panel
 
                 RowLayout {
+                    id: toolbar
                     anchors.fill: parent
                     anchors.leftMargin: 14
                     anchors.rightMargin: 14
                     spacing: 8
+                    // Measured from the controls' own sizes, which don't depend
+                    // on whether the caption shows, so this can't loop.
+                    readonly property bool tight: {
+                        let need = quotesLabel.implicitWidth + 10 + spacing * (children.length - 1)
+                        for (const child of children)
+                            if (child !== quotesLabel)
+                                need += child.Layout.preferredWidth > 0 ? child.Layout.preferredWidth : child.implicitWidth
+                        return need > width
+                    }
 
                     Button {
                         id: cleanButton
@@ -230,19 +245,27 @@ ApplicationWindow {
                         onClicked: win.compact()
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: qsTr("Smart Clean, then rejoin wrapped lines (Ctrl+Shift+Enter)")
+                        ToolTip.text: qsTr("Smart Clean, then rejoin wrapped lines and drop blank lines (Ctrl+Shift+Enter)")
                     }
 
+                    // In longer languages the window can run short of room:
+                    // this label and the buttons on the right give way first,
+                    // shortening with … rather than being cut off.
                     Label {
+                        id: quotesLabel
+                        visible: !toolbar.tight
                         Layout.leftMargin: 10
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: implicitWidth
                         text: qsTr("Quotes")
                         color: win.muted
+                        elide: Text.ElideRight
                     }
 
                     ComboBox {
                         id: quotes
                         objectName: "quotes"
-                        Layout.preferredWidth: 160
+                        Layout.preferredWidth: Math.min(260, Math.max(140, implicitContentWidth + 60))
                         focusPolicy: Qt.NoFocus
                         Material.roundedScale: theme.radius
                         textRole: "text"
@@ -259,14 +282,18 @@ ApplicationWindow {
                     Item { Layout.fillWidth: true }
 
                     ToolButton {
+                        Layout.minimumWidth: 56
+                        Layout.preferredWidth: implicitWidth
                         text: qsTr("Paste")
                         focusPolicy: Qt.NoFocus
                         onClicked: win.paste()
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: qsTr("Paste at the cursor (Ctrl+Shift+V)")
+                        ToolTip.text: qsTr("Paste at the cursor (Ctrl+V or Ctrl+Shift+V)")
                     }
                     ToolButton {
+                        Layout.minimumWidth: 56
+                        Layout.preferredWidth: implicitWidth
                         text: qsTr("Copy all")
                         focusPolicy: Qt.NoFocus
                         enabled: !backend.empty
@@ -277,6 +304,8 @@ ApplicationWindow {
                     }
                     ToolButton {
                         objectName: "showHidden"
+                        Layout.minimumWidth: 56
+                        Layout.preferredWidth: implicitWidth
                         text: qsTr("Show hidden")
                         checkable: true
                         checked: backend.showHidden
@@ -290,6 +319,8 @@ ApplicationWindow {
                         ToolTip.text: qsTr("Mark hidden characters and odd spaces (Ctrl+Shift+H)")
                     }
                     ToolButton {
+                        Layout.minimumWidth: 56
+                        Layout.preferredWidth: implicitWidth
                         text: qsTr("Find")
                         focusPolicy: Qt.NoFocus
                         onClicked: win.openFind(false)
@@ -424,7 +455,7 @@ ApplicationWindow {
                                     visible: !row.header
                                     anchors.fill: parent
                                     radius: Math.min(4, theme.radius)
-                                    color: hover.hovered ? (theme.colors.selection || Qt.alpha(theme.accent, 0.2)) : "transparent"
+                                    color: hover.hovered ? Qt.alpha(theme.accent, 0.2) : "transparent"
 
                                     RowLayout {
                                         anchors.fill: parent
@@ -508,17 +539,22 @@ ApplicationWindow {
                     // The empty state says what to do, never a blank page.
                     Column {
                         anchors.centerIn: parent
+                        width: parent.width - 48
                         visible: backend.empty
                         spacing: 10
 
                         Label {
-                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
                             text: qsTr("Paste, rinse, copy.")
                             font.pixelSize: 26
                             color: win.muted
                         }
                         Label {
-                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
                             text: qsTr("Ctrl+V to paste · Ctrl+Enter to clean · Ctrl+Shift+C to copy it all")
                             color: win.muted
                         }
@@ -695,12 +731,19 @@ ApplicationWindow {
                         text: win.status
                     }
                     Label {
+                        visible: win.status === "" && win.width > 1100
                         text: qsTr("Select text first to change only that part · F1 for keys")
                         color: win.muted
+                        elide: Text.ElideRight
                     }
                 }
             }
         }
+    }
+
+    Connections {
+        target: backend
+        function onProblem(message) { win.say(message) }
     }
 
     TaskDialog {

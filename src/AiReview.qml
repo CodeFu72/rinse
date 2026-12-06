@@ -90,7 +90,9 @@ Dialog {
                 Layout.preferredWidth: 220
                 focusPolicy: Qt.NoFocus
                 Material.roundedScale: theme.radius
-                model: ai.models.length > 0 ? ai.models : [ai.model]
+                // The chosen model shows even when it isn't installed, so the
+                // box and the error never disagree.
+                model: ai.models.indexOf(ai.model) >= 0 ? ai.models : [ai.model].concat(ai.models)
                 currentIndex: Math.max(0, model.indexOf(ai.model))
                 onActivated: ai.model = currentText
             }
@@ -101,20 +103,22 @@ Dialog {
             Layout.fillHeight: true
             spacing: 14
 
+            // A fixed count, so streaming text updates the panes in place
+            // instead of rebuilding them (and their scroll) on every piece.
             Repeater {
-                model: [
-                    { title: qsTr("Before"), body: review.before },
-                    { title: qsTr("After"), body: ai.output }
-                ]
+                model: 2
                 delegate: ColumnLayout {
-                    required property var modelData
+                    id: pane
+                    required property int index
+                    readonly property var modelData: index === 0 ? { title: qsTr("Before"), body: review.before }
+                                                                 : { title: qsTr("After"), body: ai.output }
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.preferredWidth: 1
                     spacing: 6
 
                     Label {
-                        text: modelData.title
+                        text: pane.modelData.title
                         color: theme.accent
                         font.bold: true
                         font.capitalization: Font.AllUppercase
@@ -134,7 +138,7 @@ Dialog {
                                 selectByMouse: true
                                 wrapMode: TextEdit.Wrap
                                 textFormat: TextEdit.PlainText
-                                text: modelData.body
+                                text: pane.modelData.body
                                 background: null
                                 padding: 14
                             }
@@ -199,8 +203,8 @@ Dialog {
                 contentItem: Label {
                     text: useButton.text
                     font: useButton.font
-                    color: theme.accentForeground
-                    opacity: useButton.enabled ? 1 : 0.5
+                    color: useButton.enabled ? theme.accentForeground : theme.foreground
+                    opacity: useButton.enabled ? 1 : 0.38
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }

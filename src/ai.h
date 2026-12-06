@@ -50,7 +50,7 @@ public:
 
     Q_INVOKABLE void start(const QString &toolId, const QString &text);
     Q_INVOKABLE void stop();
-    // Lists the installed local models, starting Ollama if it isn't running.
+    // Lists the installed local models (Ollama must already be running).
     Q_INVOKABLE void refreshModels();
 
     // What a reply shows while it streams: a <think> block hidden.
@@ -93,6 +93,7 @@ private:
     QTimer m_wait;
     QElapsedTimer m_waited;
     int m_generation = 0;
+    int m_modelRequests = 0;
 
     bool m_busy = false, m_done = false;
     QString m_status, m_error, m_raw, m_output, m_model;

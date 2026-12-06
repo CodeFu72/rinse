@@ -20,7 +20,7 @@ namespace {
 const char *Usage = R"(Rinse: paste, rinse, copy.
 
 Usage:
-  rinse                    open the window (also: rinse open)
+  rinse [FILE]             open the window, with FILE's text (also: rinse open [FILE])
   rinse clip [TOOL|TASK]   clean the clipboard in place (Smart Clean by default)
   rinse run TOOL... < in   clean standard input with tools or saved tasks, in order
   rinse ops                list the tools and saved tasks
@@ -65,6 +65,13 @@ void notify(const QString &summary, const QString &body) {
         QTextStream(stderr) << "rinse: " << summary << ": " << body << "\n";
 }
 
+// For an error that is also printed to stderr: shown on the desktop, unless
+// a script asked for --json, and never printed a second time.
+void notify(const QString &summary, const QString &body, bool json) {
+    if (!json)
+        QProcess::execute("notify-send", {"-a", "Rinse", "-t", "2500", summary, body});
+}
+
 bool clipboardTool(const QString &tool, QString *error) {
     if (QStandardPaths::findExecutable(tool).isEmpty()) {
         *error = "wl-clipboard isn't installed (on Omarchy: omarchy pkg add wl-clipboard).";
@@ -81,14 +88,30 @@ int clip(const QString &tool, bool json) {
         return 1;
     }
     if (!clipboardTool("wl-paste", &error) || !clipboardTool("wl-copy", &error)) {
-        notify("Rinse couldn't clean the clipboard", error);
+        notify("Rinse couldn't clean the clipboard", error, json);
         err(error);
         return 1;
     }
     QProcess paste;
     paste.start("wl-paste", {"--no-newline", "--type", "text"});
-    paste.waitForFinished(5000);
+    if (!paste.waitForFinished(5000) || paste.exitStatus() != QProcess::NormalExit) {
+        error = "Couldn't read the clipboard: wl-paste didn't answer.";
+        notify("Rinse couldn't clean the clipboard", error, json);
+        err(error);
+        return 1;
+    }
     const QString before = QString::fromUtf8(paste.readAllStandardOutput());
+    // wl-paste fails both for an empty clipboard and for no Wayland at all;
+    // only the first is fine.
+    const QString pasteError = QString::fromUtf8(paste.readAllStandardError()).trimmed();
+    if (paste.exitCode() != 0 && !pasteError.contains("No selection", Qt::CaseInsensitive)
+        && !pasteError.contains("Nothing is copied", Qt::CaseInsensitive)
+        && !pasteError.contains("No suitable type", Qt::CaseInsensitive)) {
+        error = "Couldn't read the clipboard. " + pasteError;
+        notify("Rinse couldn't clean the clipboard", error, json);
+        err(error);
+        return 1;
+    }
     if (before.isEmpty()) {
         if (json)
             printJson({{"changed", false}, {"reason", "empty"}});
@@ -99,9 +122,18 @@ int clip(const QString &tool, bool json) {
     QString after = before;
     runOne(settings, tool, &after, &error);
     if (!error.isEmpty()) {
-        notify("Rinse couldn't clean the clipboard", error);
+        notify("Rinse couldn't clean the clipboard", error, json);
         err(error);
         return 1;
+    }
+    // A tool that keeps nothing (extract emails from text without any)
+    // leaves the clipboard as it was instead of emptying it.
+    if (after.isEmpty()) {
+        if (json)
+            printJson({{"changed", false}, {"reason", "nothing-left"}});
+        else
+            notify("Rinse", "Nothing was left after cleaning, so the clipboard is unchanged.");
+        return 0;
     }
     const int removed = Ops::hiddenCount(before) - Ops::hiddenCount(after);
     if (after == before) {
@@ -112,12 +144,14 @@ int clip(const QString &tool, bool json) {
         return 0;
     }
     QProcess copy;
-    copy.start("wl-copy", {});
+    // Always offered as plain text: left to guess, wl-copy would offer
+    // cleaned JSON as application/json only.
+    copy.start("wl-copy", {"--type", "text/plain;charset=utf-8"});
     copy.write(after.toUtf8());
     copy.closeWriteChannel();
-    if (!copy.waitForFinished(5000) || copy.exitCode() != 0) {
+    if (!copy.waitForFinished(5000) || copy.exitStatus() != QProcess::NormalExit || copy.exitCode() != 0) {
         error = "Couldn't copy to the clipboard. " + QString::fromUtf8(copy.readAllStandardError()).trimmed();
-        notify("Rinse couldn't clean the clipboard", error);
+        notify("Rinse couldn't clean the clipboard", error, json);
         err(error);
         return 1;
     }

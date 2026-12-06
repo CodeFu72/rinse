@@ -45,6 +45,8 @@ Ai::Ai(const QString &settingsPath, QObject *parent, const QUrl &host, const QSt
       m_ollama(ollama) {
     // Only ever this computer: no proxy may carry the text elsewhere.
     m_net.setProxy(QNetworkProxy::NoProxy);
+    // Nor a redirect: a 307 from port 11434 would carry the text elsewhere.
+    m_net.setRedirectPolicy(QNetworkRequest::ManualRedirectPolicy);
     const QString saved = Settings::read(m_settingsPath).value("ai_model").toString();
     m_model = modelNameOk(saved) ? saved : defaultModel();
     m_wait.setInterval(300);
@@ -175,12 +177,15 @@ void Ai::fail(const QString &message) {
 }
 
 void Ai::refreshModels() {
+    const int asked = ++m_modelRequests;
     QNetworkReply *reply = get("/api/tags", 3000);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, asked] {
         reply->deleteLater();
+        // Only the newest answer counts, and a failed one changes nothing.
+        if (asked != m_modelRequests || reply->error() != QNetworkReply::NoError)
+            return;
         QStringList models;
-        if (reply->error() == QNetworkReply::NoError)
-            for (const QJsonValue &m : QJsonDocument::fromJson(reply->readAll()).object().value("models").toArray())
+        for (const QJsonValue &m : QJsonDocument::fromJson(reply->readAll()).object().value("models").toArray())
                 if (const QString name = m.toObject().value("name").toString(); modelNameOk(name))
                     models << name;
         if (models != m_models) {
@@ -233,8 +238,17 @@ void Ai::ensureLocalOnly() {
     const QString path = QDir::homePath() + "/.ollama/server.json";
     QFile existing(path);
     QJsonObject config;
-    if (existing.open(QIODevice::ReadOnly))
-        config = QJsonDocument::fromJson(existing.readAll()).object();
+    if (existing.exists()) {
+        // Someone else's settings: never replace a file that can't be read
+        // or parsed. The model check still refuses cloud models.
+        if (!existing.open(QIODevice::ReadOnly))
+            return;
+        QJsonParseError error;
+        const QJsonDocument doc = QJsonDocument::fromJson(existing.readAll(), &error);
+        if (error.error != QJsonParseError::NoError || !doc.isObject())
+            return;
+        config = doc.object();
+    }
     if (config.value("disable_ollama_cloud").toBool())
         return;
     config.insert("disable_ollama_cloud", true);
@@ -374,8 +388,12 @@ void Ai::stream() {
             if (line.isEmpty())
                 continue;
             const QJsonObject piece = QJsonDocument::fromJson(line).object();
-            if (piece.contains("error"))
+            if (piece.contains("error")) {
+                ++m_generation;
+                reply->disconnect(this);
+                reply->abort();
                 return fail(tr("Ollama: %1").arg(piece.value("error").toString()));
+            }
             if (m_status != tr("Writing…"))
                 setStatus(tr("Writing…"));
             m_raw += piece.value("message").toObject().value("content").toString();
@@ -390,6 +408,13 @@ void Ai::stream() {
         if (reply->error() != QNetworkReply::NoError) {
             const QString said = QJsonDocument::fromJson(m_pending).object().value("error").toString();
             return fail(tr("The local AI stopped unexpectedly. %1").arg(said.isEmpty() ? reply->errorString() : said));
+        }
+        // A last line without its newline still counts.
+        if (const QByteArray rest = m_pending.trimmed(); !rest.isEmpty()) {
+            const QJsonObject piece = QJsonDocument::fromJson(rest).object();
+            if (piece.contains("error"))
+                return fail(tr("Ollama: %1").arg(piece.value("error").toString()));
+            m_raw += piece.value("message").toObject().value("content").toString();
         }
         m_output = tidy(m_raw, m_input);
         emit outputChanged();

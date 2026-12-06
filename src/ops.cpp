@@ -105,6 +105,24 @@ bool joinerInEmoji(const Chars &c, qsizetype i) {
     return i > 0 && i + 1 < c.size() && isEmojiish(c[i - 1]) && isEmojiish(c[i + 1]);
 }
 
+// Persian, Arabic-script and Indic writing need the zero-width non-joiner
+// (U+200C) between letters: می‌خواهم. Elsewhere it's leftover junk.
+bool joinerScript(char32_t c) {
+    switch (QChar::script(c)) {
+    case QChar::Script_Arabic: case QChar::Script_Syriac: case QChar::Script_Thaana: case QChar::Script_Nko:
+    case QChar::Script_Devanagari: case QChar::Script_Bengali: case QChar::Script_Gurmukhi:
+    case QChar::Script_Gujarati: case QChar::Script_Oriya: case QChar::Script_Tamil: case QChar::Script_Telugu:
+    case QChar::Script_Kannada: case QChar::Script_Malayalam: case QChar::Script_Sinhala:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool nonJoinerInWord(const Chars &c, qsizetype i) {
+    return i > 0 && i + 1 < c.size() && joinerScript(c[i - 1]) && joinerScript(c[i + 1]);
+}
+
 // ---------- spaces and lines ----------
 
 QString normalizeSpaces(const QString &text) {
@@ -120,8 +138,8 @@ QString removeInvisible(const QString &text) {
     Chars out;
     out.reserve(c.size());
     for (qsizetype i = 0; i < c.size(); ++i) {
-        if (c[i] == 0x200D) {
-            if (joinerInEmoji(c, i))
+        if (c[i] == 0x200D || c[i] == 0x200C) {
+            if (c[i] == 0x200D ? joinerInEmoji(c, i) : nonJoinerInWord(c, i))
                 out << c[i];
             continue;
         }
@@ -284,14 +302,16 @@ QString quotesCurly(const QString &text) {
     Chars out;
     out.reserve(c.size());
     for (qsizetype i = 0; i < c.size(); ++i) {
+        // Decided from what's already been written, so a quote just inside
+        // another (“‘Hello’”) sees the curly opener before it.
         if (c[i] == '"') {
-            out << (opensQuote(c, i) ? U'“' : U'”');
+            out << (opensQuote(out, i) ? U'“' : U'”');
         } else if (c[i] == '\'') {
             const bool prevAlnum = i > 0 && isAlnum(c[i - 1]);
             const bool nextAlnum = i + 1 < c.size() && isAlnum(c[i + 1]);
             // ’90s, ’em: an apostrophe before digits at a word start.
-            const bool elision = opensQuote(c, i) && i + 1 < c.size() && c[i + 1] >= '0' && c[i + 1] <= '9';
-            out << ((prevAlnum && nextAlnum) || elision || !opensQuote(c, i) ? U'’' : U'‘');
+            const bool elision = opensQuote(out, i) && i + 1 < c.size() && c[i + 1] >= '0' && c[i + 1] <= '9';
+            out << ((prevAlnum && nextAlnum) || elision || !opensQuote(out, i) ? U'’' : U'‘');
         } else {
             out << c[i];
         }
@@ -731,7 +751,8 @@ QString htmlToText(const QString &input) {
     // One pattern per element, so <style>…</style> can't run on to a later
     // </head>. Comments go first; <head> last, after what can sit inside it.
     static const QList<QRegularExpression> dropped = [] {
-        QList<QRegularExpression> list{re("<!--.*?-->", QRegularExpression::DotMatchesEverythingOption)};
+        QList<QRegularExpression> list{re("<!--.*?-->", QRegularExpression::DotMatchesEverythingOption),
+                                       re("<![a-zA-Z][^>]*>"), re(R"(<\?[^>]*\?>)")};
         for (const char *tag : {"script", "style", "noscript", "template", "head"})
             list << re(QString(R"(<%1\b[^>]*>.*?</%1\s*>)").arg(tag),
                        QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
@@ -793,11 +814,15 @@ QString htmlToText(const QString &input) {
 
 QString trimLink(QString s) {
     static const QString trailing = QStringLiteral(".,;:!?'\"’”");
-    while (!s.isEmpty() && trailing.contains(s.back()))
-        s.chop(1);
-    // An unbalanced closing bracket the sentence wrapped around the link.
-    while ((s.endsWith(')') && s.count('(') < s.count(')')) || (s.endsWith(']') && s.count('[') < s.count(']')))
-        s.chop(1);
+    // Punctuation and an unbalanced closing bracket the sentence wrapped
+    // around the link, in any order: "(see https://x.org/a.)".
+    for (qsizetype before = -1; before != s.size();) {
+        before = s.size();
+        while (!s.isEmpty() && trailing.contains(s.back()))
+            s.chop(1);
+        while ((s.endsWith(')') && s.count('(') < s.count(')')) || (s.endsWith(']') && s.count('[') < s.count(']')))
+            s.chop(1);
+    }
     return s;
 }
 
@@ -880,9 +905,14 @@ bool isHiddenAt(const QString &text, qsizetype index) {
         c = QChar::surrogateToUcs4(unit, text.at(index + 1));
     if (c == 0x200D) {
         // Look at the whole characters on either side, which may be emoji outside the BMP.
-        const QString before = text.left(index), after = text.mid(index + 1, 2);
-        const Chars b = chars(before.right(2)), a = chars(after);
+        const qsizetype from = std::max<qsizetype>(0, index - 2);
+        const Chars b = chars(text.mid(from, index - from)), a = chars(text.mid(index + 1, 2));
         return !(!b.isEmpty() && !a.isEmpty() && isEmojiish(b.last()) && isEmojiish(a.first()));
+    }
+    if (c == 0x200C) {
+        const qsizetype from = std::max<qsizetype>(0, index - 2);
+        const Chars b = chars(text.mid(from, index - from)), a = chars(text.mid(index + 1, 2));
+        return !(!b.isEmpty() && !a.isEmpty() && joinerScript(b.last()) && joinerScript(a.first()));
     }
     return isInvisible(c) || c == '\r' || isOddSpace(c);
 }
@@ -893,6 +923,8 @@ int hiddenCount(const QString &text) {
     for (qsizetype i = 0; i < c.size(); ++i) {
         if (c[i] == 0x200D)
             n += joinerInEmoji(c, i) ? 0 : 1;
+        else if (c[i] == 0x200C)
+            n += nonJoinerInWord(c, i) ? 0 : 1;
         else if (isInvisible(c[i]) || c[i] == '\r' || isOddSpace(c[i]))
             ++n;
     }
@@ -1027,10 +1059,36 @@ QString apply(const QString &id, const QString &text, const Options &options, QS
     return text;
 }
 
-int wordCount(const QString &text) { return int(words(text).size()); }
+// Counted by walking the boundaries, without copying each piece: these run
+// on every keystroke.
+int wordCount(const QString &text) {
+    int n = 0;
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Word, text);
+    qsizetype last = 0;
+    while (finder.toNextBoundary() != -1) {
+        const qsizetype at = finder.position();
+        for (qsizetype i = last; i < at; ++i) {
+            const QChar ch = text.at(i);
+            if (ch.isLetterOrNumber() || (ch.isHighSurrogate() && i + 1 < at
+                                          && QChar::isLetterOrNumber(QChar::surrogateToUcs4(ch, text.at(i + 1))))) {
+                ++n;
+                break;
+            }
+        }
+        last = at;
+    }
+    return n;
+}
 
 int characterCount(const QString &text) {
-    return int(segments(text, QTextBoundaryFinder::Grapheme).size());
+    int n = 0;
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+    qsizetype last = 0;
+    while (finder.toNextBoundary() != -1) {
+        n += finder.position() > last;
+        last = finder.position();
+    }
+    return n + (last < text.size());
 }
 
 int lineCount(const QString &text) { return text.isEmpty() ? 0 : int(text.count('\n')) + 1; }

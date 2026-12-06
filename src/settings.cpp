@@ -23,7 +23,12 @@ QJsonObject read(const QString &path) {
 
 bool save(const QString &path, const QString &key, const QJsonValue &value) {
     QFile existing(path);
-    if (existing.exists() && existing.open(QIODevice::ReadOnly)) {
+    QJsonObject settings;
+    if (existing.exists()) {
+        // A file that can't be read is left alone rather than replaced with
+        // only this one setting: the saved tasks are in it.
+        if (!existing.open(QIODevice::ReadOnly))
+            return false;
         QJsonParseError error;
         const QJsonDocument doc = QJsonDocument::fromJson(existing.readAll(), &error);
         existing.close();
@@ -31,9 +36,10 @@ bool save(const QString &path, const QString &key, const QJsonValue &value) {
             const QString aside = path + ".unreadable-" + QString::number(QDateTime::currentSecsSinceEpoch());
             if (!QFile::rename(path, aside))
                 return false;
+        } else {
+            settings = doc.object();
         }
     }
-    QJsonObject settings = read(path);
     settings.insert(key, value);
     QDir().mkpath(QFileInfo(path).absolutePath());
     QSaveFile file(path);
