@@ -1,6 +1,8 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="TaskDialog.qml">TaskDialog.qml</file>
+        <file alias="AiReview.qml">AiReview.qml</file>
         <file alias="emoji.tsv">emoji.tsv</file>
         <file alias="rinse.svg">../share/rinse.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>

@@ -13,10 +13,14 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QProcess>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTimer>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QtTest>
 
+#include "ai.h"
 #include "backend.h"
 #include "ops.h"
 #include "theme.h"
@@ -167,6 +171,67 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 }
 
 QString run(const QString &id, const QString &text) { return Ops::apply(id, text); }
+
+// A tiny stand-in for Ollama on 127.0.0.1: answers the four endpoints Rinse
+// uses, streams its chat reply in pieces, and records what it was asked.
+class FakeOllama : public QObject {
+public:
+    QStringList installed{"qwen3:4b-instruct", "gpt-oss:120b-cloud"};
+    QList<QByteArray> chatPieces{"{\"message\":{\"content\":\"<think>hmm</think>Here is the text:\\n\"}}\n",
+                                 "{\"message\":{\"content\":\"Hello there.\"}}\n", "{\"done\":true}\n"};
+    QByteArray lastChat;
+
+    FakeOllama() {
+        server.listen(QHostAddress::LocalHost);
+        connect(&server, &QTcpServer::newConnection, this, [this] {
+            QTcpSocket *socket = server.nextPendingConnection();
+            auto *buffer = new QByteArray;
+            connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+                *buffer += socket->readAll();
+                const qsizetype headerEnd = buffer->indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    return;
+                const QByteArray head = buffer->left(headerEnd);
+                static const QRegularExpression lengthHeader("content-length: *(\\d+)", QRegularExpression::CaseInsensitiveOption);
+                const auto length = lengthHeader.match(QString::fromLatin1(head));
+                const int bodySize = length.hasMatch() ? length.captured(1).toInt() : 0;
+                if (buffer->size() < headerEnd + 4 + bodySize)
+                    return;
+                const QByteArray path = head.split(' ').value(1);
+                const QByteArray body = buffer->mid(headerEnd + 4, bodySize);
+                delete buffer;
+                answer(socket, path, body);
+            });
+        });
+    }
+    QUrl url() const { return QUrl(QString("http://127.0.0.1:%1").arg(server.serverPort())); }
+
+private:
+    void answer(QTcpSocket *socket, const QByteArray &path, const QByteArray &body) {
+        auto reply = [socket](const QByteArray &json) {
+            socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                          + QByteArray::number(json.size()) + "\r\nConnection: close\r\n\r\n" + json);
+            socket->disconnectFromHost();
+        };
+        if (path == "/api/version") {
+            reply("{\"version\":\"0.0.0\"}");
+        } else if (path == "/api/tags") {
+            QJsonArray models;
+            for (const QString &name : installed)
+                models.append(QJsonObject{{"name", name}});
+            reply(QJsonDocument(QJsonObject{{"models", models}}).toJson(QJsonDocument::Compact));
+        } else if (path == "/api/show") {
+            reply("{\"model_info\":{},\"remote_host\":null}");
+        } else {
+            lastChat = body;
+            socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n");
+            for (int i = 0; i < chatPieces.size(); ++i)
+                QTimer::singleShot(30 * (i + 1), socket, [socket, piece = chatPieces[i]] { socket->write(piece); });
+            QTimer::singleShot(30 * (chatPieces.size() + 1), socket, [socket] { socket->disconnectFromHost(); });
+        }
+    }
+    QTcpServer server;
+};
 
 } // namespace
 
@@ -330,6 +395,110 @@ private slots:
         QCOMPARE(saved.value("smart_quotes").toString(), QString("keep"));
         QCOMPARE(saved.value("tasks").toArray().size(), 1);
         QCOMPARE(Backend(path).quoteMode(), QString("keep"));
+    }
+
+    void tasksRunSaveAndDelete() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("settings.json");
+        // No file yet: the three starter tasks, as the Rust Rinse had.
+        Backend backend(path);
+        QCOMPARE(backend.tasks().size(), 3);
+        QCOMPARE(backend.taskIndex("web page → notes"), 1);
+
+        // A find-and-replace step with a group, then a tool.
+        const QVariantList steps{QVariantMap{{"op", "replace"}, {"find", "(\\w+)@example\\.com"}, {"replace", "$1 at work"}, {"regex", true}},
+                                 QVariantMap{{"op", "upper_case"}}};
+        QCOMPARE(Backend::runSteps("mail sam@example.com", steps, {}), QString("MAIL SAM AT WORK"));
+        QString error;
+        QCOMPARE(Backend::runSteps("x", {QVariantMap{{"op", "nope"}}}, {}, &error), QString("x"));
+        QVERIFY(!error.isEmpty());
+
+        QVERIFY(backend.saveTask(-1, "Shout", {QVariantMap{{"op", "upper_case"}}}));
+        QVERIFY(!backend.saveTask(-1, "shout", {QVariantMap{{"op", "lower_case"}}}));  // the name is taken
+        QVERIFY(!backend.saveTask(-1, "  ", {QVariantMap{{"op", "lower_case"}}}));
+        QVERIFY(!backend.saveTask(-1, "Empty", {}));
+        QCOMPARE(Backend(path).tasks().size(), 4);
+        backend.deleteTask(0);
+        const Backend reread(path);
+        QCOMPARE(reread.tasks().size(), 3);
+        QCOMPARE(reread.taskIndex("Email → Obsidian"), -1);
+        QCOMPARE(reread.taskIndex("Shout"), 2);
+    }
+
+    void unreadableSettingsAreSetAside() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("settings.json");
+        QVERIFY(write(path, "{ not json"));
+        Backend backend(path);
+        backend.setQuoteMode("curly");
+        QCOMPARE(Backend(path).quoteMode(), QString("curly"));
+        QCOMPARE(QDir(dir.path()).entryList({"settings.json.unreadable-*"}).size(), 1);
+    }
+
+    // ---------- the offline AI ----------
+
+    void aiTidiesWhatTheModelSays() {
+        QCOMPARE(Ai::tidy("<think>hmm</think>\n\nHello there.", "hi"), QString("Hello there."));
+        QCOMPARE(Ai::tidy("```markdown\n# Title\n- a\n```", "x"), QString("# Title\n- a"));
+        QCOMPARE(Ai::tidy("Here is the revised text:\nHello.", "x"), QString("Hello."));
+        QCOMPARE(Ai::tidy("\"Hello.\"", "hello"), QString("Hello."));
+        QCOMPARE(Ai::tidy("\"Quoted\" stays", "\"quoted\" stays"), QString("\"Quoted\" stays"));
+        QCOMPARE(Ai::tidy("Hi", "hi\n"), QString("Hi\n"));
+        QCOMPARE(Ai::tidy("\"Hi,\" she said. \"Bye.\"", "hi she said bye"), QString("\"Hi,\" she said. \"Bye.\""));
+        QCOMPARE(Ai::tidy("Hello,  \n\nThanks.  ", "x"), QString("Hello,\n\nThanks."));
+        QCOMPARE(Ai::visible("<think>partial"), QString());
+        QVERIFY(Ai::modelNameOk("qwen3:4b"));
+        QVERIFY(!Ai::modelNameOk("gpt-oss:120b-cloud"));
+        QVERIFY(!Ai::modelNameOk("../../etc"));
+        QCOMPARE(Ai::catalog().size(), 7);
+    }
+
+    void aiRewritesThroughALocalModel() {
+        QTemporaryDir dir;
+        FakeOllama ollama;
+        Ai ai(dir.filePath("settings.json"), nullptr, ollama.url(), QString());
+        ai.start("ai_grammar", "hello there.");
+        QVERIFY(ai.busy());
+        QTRY_VERIFY(ai.done());
+        QCOMPARE(ai.error(), QString());
+        QCOMPARE(ai.output(), QString("Hello there."));
+        const QJsonObject asked = QJsonDocument::fromJson(ollama.lastChat).object();
+        QCOMPARE(asked.value("model").toString(), QString("qwen3:4b-instruct"));
+        QCOMPARE(asked.value("messages").toArray().last().toObject().value("content").toString(), QString("hello there."));
+        // A cloud model is never offered.
+        QTRY_COMPARE(ai.models(), QStringList{"qwen3:4b-instruct"});
+
+        // The model choice is kept for next time; a model that isn't there says how to get it.
+        ollama.installed = {"qwen3:4b-instruct", "llama3:8b"};
+        ai.setModel("llama3:8b");
+        QCOMPARE(Ai(dir.filePath("settings.json")).model(), QString("llama3:8b"));
+        ollama.installed = {"qwen3:4b-instruct"};
+        ai.start("ai_summary", "Some text.");
+        QTRY_VERIFY(!ai.busy());
+        QVERIFY(ai.error().contains("ollama pull llama3:8b"));
+
+        // Stopping drops the reply.
+        ai.setModel("qwen3:4b-instruct");
+        ai.start("ai_summary", "Some text.");
+        ai.stop();
+        QVERIFY(!ai.busy());
+        QTest::qWait(300);
+        QVERIFY(!ai.done());
+        QCOMPARE(ai.output(), QString());
+    }
+
+    void aiSaysWhenOllamaIsMissing() {
+        QTemporaryDir dir;
+        QTcpServer closed;
+        QVERIFY(closed.listen(QHostAddress::LocalHost));
+        const quint16 port = closed.serverPort();
+        closed.close();
+        Ai ai(dir.filePath("settings.json"), nullptr, QUrl(QString("http://127.0.0.1:%1").arg(port)), QString());
+        ai.start("ai_grammar", "hello");
+        QTRY_VERIFY(!ai.busy());
+        QVERIFY(ai.error().contains("Ollama isn't installed"));
+        ai.start("ai_grammar", "   ");
+        QVERIFY(ai.error().contains("Nothing to rewrite"));
     }
 
     void replacementsExpandGroupsOnlyInRegexMode() {
@@ -535,6 +704,8 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         Backend backend(dir.filePath("settings.json"));
+        // Declared before the engine, so it outlives the window that reads it.
+        Ai ai(dir.filePath("settings.json"), nullptr, QUrl("http://127.0.0.1:9"), QString());
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -545,6 +716,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("ai", &ai);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -600,6 +772,29 @@ private slots:
         QVERIFY(result.value("changed").toBool());
         QCOMPARE(backend.text(), QString("HELL0 w0rld and \"m0re\""));
 
+        // The task editor opens on a saved task with its steps, and the
+        // window's own keys rest while it's open.
+        auto *tasks = window->findChild<QObject *>("taskDialog");
+        QVERIFY(tasks);
+        QVERIFY(QMetaObject::invokeMethod(tasks, "edit", Q_ARG(QVariant, 2)));
+        QTRY_VERIFY(tasks->property("opened").toBool());
+        QCOMPARE(tasks->property("steps").toList().size(), 4);
+        const QString before = backend.text();
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QCOMPARE(backend.text(), before);
+        QVERIFY(QMetaObject::invokeMethod(tasks, "close"));
+        QTRY_VERIFY(!tasks->property("visible").toBool());
+
+        // The AI view says plainly when there's no Ollama (nothing listens on port 9).
+        auto *review = window->findChild<QObject *>("aiReview");
+        QVERIFY(QMetaObject::invokeMethod(review, "begin", Q_ARG(QVariant, "ai_grammar"), Q_ARG(QVariant, "Fix grammar"),
+                                          Q_ARG(QVariant, 0), Q_ARG(QVariant, 0)));
+        QTRY_VERIFY(review->property("opened").toBool());
+        QTRY_VERIFY(ai.error().contains("Ollama isn't installed"));
+        QVERIFY(QMetaObject::invokeMethod(review, "close"));
+        QTRY_VERIFY(!review->property("visible").toBool());
+        QCOMPARE(backend.text(), before);
+
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, Qt::Key_F1);
         QTRY_VERIFY(help->property("opened").toBool());
@@ -637,7 +832,16 @@ private slots:
 
         process.start(binary, {"ops", "--json"});
         QVERIFY(process.waitForFinished(10000));
-        QCOMPARE(QJsonDocument::fromJson(process.readAllStandardOutput()).array().size(), 55);
+        const QJsonObject listed = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+        QCOMPARE(listed.value("tools").toArray().size(), 55);
+        QCOMPARE(listed.value("tasks").toArray().size(), 3);
+
+        // A saved task runs by name, case ignored.
+        process.start(binary, {"run", "list tidy-up"});
+        process.write("b\n a\n\nb\n");
+        process.closeWriteChannel();
+        QVERIFY(process.waitForFinished(10000));
+        QCOMPARE(QString::fromUtf8(process.readAllStandardOutput()), QString("a\nb"));
     }
 };
 

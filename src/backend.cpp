@@ -1,10 +1,12 @@
 #include "backend.h"
+#include "settings.h"
 
 #include <QClipboard>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQuickTextDocument>
@@ -21,13 +23,6 @@ namespace {
 // More matches than this are counted but not all painted, so a pattern like
 // "e" in a long text doesn't stall the window.
 constexpr int MaxHighlights = 5000;
-
-QJsonObject readSettings(const QString &path) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly))
-        return {};
-    return QJsonDocument::fromJson(file.readAll()).object();
-}
 
 } // namespace
 
@@ -80,12 +75,70 @@ private:
 
 Backend::Backend(const QString &settingsPath, QObject *parent)
     : QObject(parent),
-      m_settingsPath(settingsPath.isEmpty()
-                         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/rinse/settings.json"
-                         : settingsPath) {
-    const QJsonObject settings = readSettings(m_settingsPath);
+      m_settingsPath(settingsPath.isEmpty() ? Settings::defaultPath() : settingsPath) {
+    const QJsonObject settings = Settings::read(m_settingsPath);
     m_options.quotes = Ops::quoteModeFromString(settings.value("smart_quotes").toString());
     m_options.tabWidth = std::clamp(settings.value("tab_width").toInt(4), 1, 16);
+    m_tasks = settings.contains("tasks") ? settings.value("tasks").toArray().toVariantList() : defaultTasks();
+}
+
+QVariantList Backend::defaultTasks() {
+    auto steps = [](const QStringList &ops) {
+        QVariantList list;
+        for (const QString &op : ops)
+            list << QVariantMap{{"op", op}};
+        return list;
+    };
+    return {
+        QVariantMap{{"name", QStringLiteral("Email → Obsidian")},
+                    {"steps", steps({"remove_quote_prefix", "smart_clean", "join_paragraphs"})}},
+        QVariantMap{{"name", QStringLiteral("Web page → notes")},
+                    {"steps", steps({"html_to_text", "smart_clean", "collapse_blank_lines"})}},
+        QVariantMap{{"name", QStringLiteral("List tidy-up")},
+                    {"steps", steps({"trim_lines", "remove_empty_lines", "remove_duplicate_lines", "sort_lines"})}},
+    };
+}
+
+int Backend::taskIndex(const QString &name) const {
+    for (int i = 0; i < m_tasks.size(); ++i)
+        if (m_tasks[i].toMap().value("name").toString().compare(name.trimmed(), Qt::CaseInsensitive) == 0)
+            return i;
+    return -1;
+}
+
+QString Backend::runSteps(const QString &text, const QVariantList &steps, const Ops::Options &options, QString *error) {
+    QString t = text;
+    for (const QVariant &entry : steps) {
+        const QVariantMap step = entry.toMap();
+        const QString op = step.value("op").toString();
+        QString stepError;
+        if (op == "replace") {
+            const QRegularExpression re = buildPattern(step.value("find").toString(), step.value("regex").toBool(),
+                                                       step.value("case").toBool(), step.value("word").toBool(),
+                                                       &stepError);
+            if (step.value("find").toString().isEmpty())
+                continue;
+            if (stepError.isEmpty()) {
+                QString out;
+                qsizetype last = 0;
+                for (auto it = re.globalMatch(t); it.hasNext();) {
+                    const auto m = it.next();
+                    out += t.mid(last, m.capturedStart() - last);
+                    out += expandReplacement(m, step.value("replace").toString(), step.value("regex").toBool());
+                    last = m.capturedEnd();
+                }
+                t = out + t.mid(last);
+            }
+        } else {
+            t = Ops::apply(op, t, options, &stepError);
+        }
+        if (!stepError.isEmpty()) {
+            if (error)
+                *error = stepError;
+            return text;
+        }
+    }
+    return t;
 }
 
 QVariantList Backend::catalog() {
@@ -175,19 +228,9 @@ void Backend::setQuoteMode(const QString &mode) {
     emit quoteModeChanged();
 }
 
-// Rewrites the settings file with one key changed and every other key kept,
-// atomically, so the Rust Rinse's saved tasks survive and a failed write
-// never leaves half a file.
 void Backend::saveSetting(const QString &key, const QJsonValue &value) {
-    QJsonObject settings = readSettings(m_settingsPath);
-    settings.insert(key, value);
-    QDir().mkpath(QFileInfo(m_settingsPath).absolutePath());
-    QSaveFile file(m_settingsPath);
-    file.setDirectWriteFallback(false);
-    if (file.open(QIODevice::WriteOnly)) {
-        file.write(QJsonDocument(settings).toJson());
-        file.commit();
-    }
+    if (!Settings::save(m_settingsPath, key, value))
+        emit problem(tr("Couldn't save the settings in %1").arg(m_settingsPath));
 }
 
 void Backend::setShowHidden(bool on) {
@@ -257,18 +300,22 @@ void Backend::refresh() {
         refind();
 }
 
-QRegularExpression Backend::pattern(QString *error) const {
-    QString p = m_findRegex ? m_findText : QRegularExpression::escape(m_findText);
-    if (m_findWord)
+QRegularExpression Backend::buildPattern(const QString &find, bool regex, bool matchCase, bool word, QString *error) {
+    QString p = regex ? find : QRegularExpression::escape(find);
+    if (word)
         p = "\\b(?:" + p + ")\\b";
     QRegularExpression::PatternOptions options =
         QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
-    if (!m_findCase)
+    if (!matchCase)
         options |= QRegularExpression::CaseInsensitiveOption;
     QRegularExpression re(p, options);
     if (!re.isValid() && error)
         *error = re.errorString();
     return re;
+}
+
+QRegularExpression Backend::pattern(QString *error) const {
+    return buildPattern(m_findText, m_findRegex, m_findCase, m_findWord, error);
 }
 
 void Backend::refind() {
@@ -342,7 +389,8 @@ void Backend::replaceRange(int start, int end, const QString &with) {
     cursor.endEditBlock();
 }
 
-QVariantMap Backend::applyTool(const QString &id, int selectionStart, int selectionEnd) {
+QVariantMap Backend::transform(int selectionStart, int selectionEnd,
+                               const std::function<QString(const QString &, QString *)> &change) {
     const QString all = text();
     int start = std::clamp(std::min(selectionStart, selectionEnd), 0, int(all.size()));
     int end = std::clamp(std::max(selectionStart, selectionEnd), 0, int(all.size()));
@@ -352,11 +400,63 @@ QVariantMap Backend::applyTool(const QString &id, int selectionStart, int select
     }
     const QString before = all.mid(start, end - start);
     QString error;
-    const QString after = Ops::apply(id, before, m_options, &error);
+    const QString after = change(before, &error);
     const bool changed = error.isEmpty() && after != before;
     if (changed)
         replaceRange(start, end, after);
-    return {{"changed", changed}, {"start", start}, {"end", start + int(after.size())}, {"error", error}};
+    return {{"changed", changed}, {"start", start}, {"end", start + int(changed ? after.size() : before.size())},
+            {"error", error}};
+}
+
+QVariantMap Backend::applyTool(const QString &id, int selectionStart, int selectionEnd) {
+    return transform(selectionStart, selectionEnd,
+                     [&](const QString &t, QString *error) { return Ops::apply(id, t, m_options, error); });
+}
+
+QVariantMap Backend::applyTask(int index, int selectionStart, int selectionEnd) {
+    if (index < 0 || index >= m_tasks.size())
+        return {{"changed", false}, {"error", tr("That task is gone")}};
+    const QVariantList steps = m_tasks[index].toMap().value("steps").toList();
+    return transform(selectionStart, selectionEnd,
+                     [&](const QString &t, QString *error) { return runSteps(t, steps, m_options, error); });
+}
+
+bool Backend::saveTask(int index, const QString &name, const QVariantList &steps) {
+    const QString trimmed = name.trimmed();
+    const int same = taskIndex(trimmed);
+    if (trimmed.isEmpty() || steps.isEmpty() || (same >= 0 && same != index))
+        return false;
+    const QVariantMap task{{"name", trimmed}, {"steps", steps}};
+    if (index >= 0 && index < m_tasks.size())
+        m_tasks[index] = task;
+    else
+        m_tasks.append(task);
+    saveTasks();
+    return true;
+}
+
+void Backend::deleteTask(int index) {
+    if (index < 0 || index >= m_tasks.size())
+        return;
+    m_tasks.removeAt(index);
+    saveTasks();
+}
+
+void Backend::saveTasks() {
+    saveSetting("tasks", QJsonArray::fromVariantList(m_tasks));
+    emit tasksChanged();
+}
+
+QString Backend::textRange(int start, int end) const {
+    const QString all = text();
+    const int s = std::clamp(std::min(start, end), 0, int(all.size()));
+    const int e = std::clamp(std::max(start, end), 0, int(all.size()));
+    return all.mid(s, e - s);
+}
+
+void Backend::replaceText(int start, int end, const QString &with) {
+    const int size = int(text().size());
+    replaceRange(std::clamp(std::min(start, end), 0, size), std::clamp(std::max(start, end), 0, size), with);
 }
 
 int Backend::paste(int start, int end) {

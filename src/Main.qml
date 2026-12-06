@@ -26,6 +26,8 @@ ApplicationWindow {
     property bool findOpen: false
     property bool replaceOpen: false
     property string status: ""
+    // The window's own keys rest while a dialog has the keyboard.
+    readonly property bool dialogOpen: taskDialog.active || aiDialog.opened
 
     // The marks follow the theme: hidden characters in its red, matches in its accent.
     Binding { target: backend; property: "hiddenColor"; value: Qt.alpha(win.warning, 0.5) }
@@ -58,6 +60,46 @@ ApplicationWindow {
         const removed = hiddenBefore - backend.hidden
         say(removed > 0 ? qsTr("%1: %Ln hidden characters removed", "", removed).arg(label)
                         : qsTr("%1: done. Ctrl+Z undoes it").arg(label))
+    }
+
+    // A sidebar row: a tool, a saved task, or an AI helper.
+    function runRow(row) {
+        if (row.kind === "task")
+            runTask(row.index, row.label)
+        else if (row.kind === "ai")
+            aiDialog.begin(row.id, row.label, editor.selectionStart, editor.selectionEnd)
+        else if (row.kind === "tool")
+            runTool(row.id, row.label)
+    }
+
+    function runTask(index, label) {
+        const result = backend.applyTask(index, editor.selectionStart, editor.selectionEnd)
+        const hadSelection = editor.selectionStart !== editor.selectionEnd
+        if (result.error)
+            say(result.error)
+        else if (!result.changed)
+            say(qsTr("%1: nothing to change").arg(label))
+        else {
+            if (hadSelection)
+                editor.select(result.start, result.end)
+            say(qsTr("%1: done. Ctrl+Z undoes it").arg(label))
+        }
+    }
+
+    readonly property var toolLabels: {
+        const labels = {}
+        for (const tool of backend.tools)
+            labels[tool.id] = tool.label
+        return labels
+    }
+
+    function stepLabel(step) {
+        return step.op === "replace" ? qsTr("Replace “%1” with “%2”").arg(step.find || "").arg(step.replace || "")
+                                     : (toolLabels[step.op] || step.op)
+    }
+
+    function describeSteps(steps) {
+        return (steps || []).map(stepLabel).join(" → ")
     }
 
     function smartClean() { runTool("smart_clean", qsTr("Smart Clean")) }
@@ -112,14 +154,20 @@ ApplicationWindow {
 
     // Rinse is a text editor, so its keys all carry Ctrl and never take a
     // letter away from typing.
-    Shortcut { sequence: "Ctrl+Return"; onActivated: win.smartClean() }
-    Shortcut { sequence: "Ctrl+Shift+Return"; onActivated: win.compact() }
-    Shortcut { sequence: "Ctrl+Shift+V"; onActivated: win.paste() }
-    Shortcut { sequence: "Ctrl+Shift+C"; onActivated: win.copyAll() }
-    Shortcut { sequence: "Ctrl+F"; onActivated: win.openFind(false) }
-    Shortcut { sequence: "Ctrl+H"; onActivated: win.openFind(true) }
-    Shortcut { sequence: "Ctrl+Shift+H"; onActivated: backend.showHidden = !backend.showHidden }
-    Shortcut { sequence: "Ctrl+K"; onActivated: { toolFilter.forceActiveFocus(); toolFilter.selectAll() } }
+    Shortcut { sequence: "Ctrl+Return"; enabled: !win.dialogOpen; onActivated: win.smartClean() }
+    Shortcut { sequence: "Ctrl+Shift+Return"; enabled: !win.dialogOpen; onActivated: win.compact() }
+    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !win.dialogOpen; onActivated: win.paste() }
+    Shortcut { sequence: "Ctrl+Shift+C"; enabled: !win.dialogOpen; onActivated: win.copyAll() }
+    Shortcut { sequence: "Ctrl+F"; enabled: !win.dialogOpen; onActivated: win.openFind(false) }
+    Shortcut { sequence: "Ctrl+H"; enabled: !win.dialogOpen; onActivated: win.openFind(true) }
+    Shortcut { sequence: "Ctrl+Shift+H"; enabled: !win.dialogOpen; onActivated: backend.showHidden = !backend.showHidden }
+    Shortcut { sequence: "Ctrl+K"; enabled: !win.dialogOpen; onActivated: { toolFilter.forceActiveFocus(); toolFilter.selectAll() } }
+    Shortcut { sequence: "Ctrl+Shift+N"; enabled: !win.dialogOpen; onActivated: taskDialog.edit(-1) }
+    Shortcut {
+        sequence: "Ctrl+Shift+G"
+        enabled: !win.dialogOpen
+        onActivated: aiDialog.begin("ai_grammar", qsTr("Fix grammar & spelling"), editor.selectionStart, editor.selectionEnd)
+    }
     Shortcut { sequence: "F3"; enabled: win.findOpen; onActivated: win.findNext(false) }
     Shortcut { sequence: "Shift+F3"; enabled: win.findOpen; onActivated: win.findNext(true) }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
@@ -128,8 +176,8 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+W"; onActivated: win.close() }
     // The editor undoes on its own while it has the keyboard; these reach it
     // from the sidebar or the find bar too.
-    Shortcut { sequences: [StandardKey.Undo]; onActivated: editor.undo() }
-    Shortcut { sequences: [StandardKey.Redo, "Ctrl+Shift+Z"]; onActivated: editor.redo() }
+    Shortcut { sequences: [StandardKey.Undo]; enabled: !win.dialogOpen; onActivated: editor.undo() }
+    Shortcut { sequences: [StandardKey.Redo, "Ctrl+Shift+Z"]; enabled: !win.dialogOpen; onActivated: editor.redo() }
 
     Timer { id: statusTimer; interval: 4500; onTriggered: win.status = "" }
 
@@ -275,11 +323,11 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             placeholderText: qsTr("Find a tool (Ctrl+K)")
                             Material.roundedScale: theme.radius
-                            // Enter runs the first tool that matches.
+                            // Enter runs the first tool or task that matches.
                             onAccepted: {
                                 for (const row of toolList.model)
-                                    if (!row.header) {
-                                        win.runTool(row.id, row.label)
+                                    if (row.kind !== "header") {
+                                        win.runRow(row)
                                         break
                                     }
                             }
@@ -297,64 +345,113 @@ ApplicationWindow {
                             clip: true
                             boundsBehavior: Flickable.StopAtBounds
                             ScrollBar.vertical: ScrollBar {}
-                            // The tools, grouped, with a heading row before each
-                            // group, narrowed to what the filter matches.
+                            // Saved tasks first, then the offline AI, then the
+                            // tools by group, each group under a heading row,
+                            // narrowed to what the filter matches.
                             model: {
                                 const query = toolFilter.text.trim().toLowerCase()
+                                const matches = (...texts) => query === "" || texts.some(t => t.toLowerCase().indexOf(query) >= 0)
                                 const rows = []
+                                const taskGroup = qsTr("My tasks")
+                                const tasks = []
+                                backend.tasks.forEach((task, index) => {
+                                    if (matches(task.name, taskGroup))
+                                        tasks.push({ kind: "task", index: index, id: "", label: task.name,
+                                                     hint: win.describeSteps(task.steps) })
+                                })
+                                if (query === "" || tasks.length > 0)
+                                    rows.push({ kind: "header", label: taskGroup, id: "", hint: "", add: true })
+                                rows.push(...tasks)
+                                const aiGroup = qsTr("AI · offline")
+                                const helpers = ai.tools.filter(t => matches(t.label, t.hint, aiGroup))
+                                if (helpers.length > 0)
+                                    rows.push({ kind: "header", label: aiGroup, id: "", hint: "" })
+                                for (const t of helpers)
+                                    rows.push({ kind: "ai", id: t.id, label: t.label, hint: t.hint })
                                 let group = ""
                                 for (const tool of backend.tools) {
-                                    if (query !== "" && tool.label.toLowerCase().indexOf(query) < 0
-                                            && tool.hint.toLowerCase().indexOf(query) < 0
-                                            && tool.group.toLowerCase().indexOf(query) < 0)
+                                    if (!matches(tool.label, tool.hint, tool.group))
                                         continue
                                     if (tool.group !== group) {
                                         group = tool.group
-                                        rows.push({ header: true, label: group, id: "", hint: "" })
+                                        rows.push({ kind: "header", label: group, id: "", hint: "" })
                                     }
-                                    rows.push({ header: false, label: tool.label, id: tool.id, hint: tool.hint })
+                                    rows.push({ kind: "tool", label: tool.label, id: tool.id, hint: tool.hint })
                                 }
                                 return rows
                             }
                             delegate: Item {
                                 id: row
                                 required property var modelData
+                                readonly property bool header: modelData.kind === "header"
                                 width: ListView.view.width
-                                height: modelData.header ? 30 : 32
+                                height: header ? 30 : 32
 
-                                Label {
-                                    visible: row.modelData.header
+                                RowLayout {
+                                    visible: row.header
                                     anchors.left: parent.left
+                                    anchors.right: parent.right
                                     anchors.leftMargin: 8
                                     anchors.bottom: parent.bottom
-                                    anchors.bottomMargin: 4
-                                    text: row.modelData.label
-                                    color: theme.accent
-                                    font.pixelSize: 11
-                                    font.bold: true
-                                    font.capitalization: Font.AllUppercase
-                                    font.letterSpacing: 0.8
+                                    spacing: 4
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        Layout.bottomMargin: 4
+                                        text: row.modelData.label
+                                        color: theme.accent
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                        font.capitalization: Font.AllUppercase
+                                        font.letterSpacing: 0.8
+                                        elide: Text.ElideRight
+                                    }
+                                    ToolButton {
+                                        objectName: "newTask"
+                                        visible: row.modelData.add === true
+                                        Layout.preferredHeight: 28
+                                        Layout.preferredWidth: 28
+                                        padding: 0
+                                        text: "+"
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: taskDialog.edit(-1)
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("New task: chain tools into one click")
+                                    }
                                 }
 
                                 Rectangle {
-                                    visible: !row.modelData.header
+                                    visible: !row.header
                                     anchors.fill: parent
                                     radius: Math.min(4, theme.radius)
                                     color: hover.hovered ? (theme.colors.selection || Qt.alpha(theme.accent, 0.2)) : "transparent"
 
-                                    Label {
+                                    RowLayout {
                                         anchors.fill: parent
                                         anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        verticalAlignment: Text.AlignVCenter
-                                        text: row.modelData.label
-                                        elide: Text.ElideRight
+                                        anchors.rightMargin: 2
+                                        spacing: 4
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: row.modelData.label
+                                            elide: Text.ElideRight
+                                        }
+                                        ToolButton {
+                                            visible: row.modelData.kind === "task" && hover.hovered
+                                            Layout.preferredHeight: 28
+                                            Layout.preferredWidth: 28
+                                            padding: 0
+                                            text: "✎"
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: taskDialog.edit(row.modelData.index)
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Edit task")
+                                        }
                                     }
 
                                     HoverHandler { id: hover }
-                                    TapHandler {
-                                        onTapped: win.runTool(row.modelData.id, row.modelData.label)
-                                    }
+                                    TapHandler { onTapped: win.runRow(row.modelData) }
                                     ToolTip.visible: hover.hovered && row.modelData.hint !== ""
                                     ToolTip.delay: 500
                                     ToolTip.text: row.modelData.hint
@@ -606,6 +703,18 @@ ApplicationWindow {
         }
     }
 
+    TaskDialog {
+        id: taskDialog
+        rightToLeft: win.rightToLeft
+        onSaid: (message) => win.say(message)
+    }
+
+    AiReview {
+        id: aiDialog
+        rightToLeft: win.rightToLeft
+        onSaid: (message) => win.say(message)
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -641,6 +750,8 @@ ApplicationWindow {
                     { keys: "Ctrl+Shift+C", action: qsTr("Copy all the text") },
                     { keys: "Ctrl+Shift+H", action: qsTr("Show or hide hidden characters") },
                     { keys: "Ctrl+K", action: qsTr("Find a tool; Enter runs it") },
+                    { keys: "Ctrl+Shift+N", action: qsTr("New task") },
+                    { keys: "Ctrl+Shift+G", action: qsTr("Fix grammar with the offline AI") },
                     { keys: "Ctrl+F", action: qsTr("Find") },
                     { keys: "Ctrl+H", action: qsTr("Find and replace") },
                     { keys: "F3 / Shift+F3", action: qsTr("Next or previous match") },

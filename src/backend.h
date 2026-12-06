@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include <functional>
 #include <QJsonValue>
 #include <QObject>
 #include <QPointer>
@@ -21,6 +22,7 @@ class Marks;
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList tools READ tools NOTIFY toolsChanged)
+    Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
     Q_PROPERTY(QString quoteMode READ quoteMode WRITE setQuoteMode NOTIFY quoteModeChanged)
     Q_PROPERTY(bool showHidden READ showHidden WRITE setShowHidden NOTIFY showHiddenChanged)
     Q_PROPERTY(QColor hiddenColor READ hiddenColor WRITE setHiddenColor NOTIFY marksChanged)
@@ -45,6 +47,17 @@ public:
     // ({id, group, label, hint}), in display order.
     static QVariantList catalog();
     QVariantList tools() const { return catalog(); }
+
+    // Saved tasks: [{name, steps: [{op} or {op: "replace", find, replace,
+    // regex, case, word}]}], the same shape the Rust Rinse saves.
+    QVariantList tasks() const { return m_tasks; }
+    static QVariantList defaultTasks();
+    // The task with this name, case ignored, or -1.
+    int taskIndex(const QString &name) const;
+    // Runs a task's steps in order. A step that can't run sets *error and
+    // returns the text as it was.
+    static QString runSteps(const QString &text, const QVariantList &steps, const Ops::Options &options,
+                            QString *error = nullptr);
 
     QString quoteMode() const { return Ops::quoteModeName(m_options.quotes); }
     void setQuoteMode(const QString &mode);
@@ -86,6 +99,16 @@ public:
     // selected, as one undoable step. Returns {changed, start, end}: the
     // range the result now covers, so the window can select it again.
     Q_INVOKABLE QVariantMap applyTool(const QString &id, int selectionStart, int selectionEnd);
+    Q_INVOKABLE QVariantMap applyTask(int index, int selectionStart, int selectionEnd);
+    // Saves a task as new (index -1) or over the one at index. Returns false
+    // when the name is empty, taken by another task, or there are no steps.
+    Q_INVOKABLE bool saveTask(int index, const QString &name, const QVariantList &steps);
+    Q_INVOKABLE void deleteTask(int index);
+    // The raw text in [start, end), for the AI's before pane.
+    Q_INVOKABLE QString textRange(int start, int end) const;
+    // Replaces [start, end) with the given text as one undoable step.
+    Q_INVOKABLE void replaceText(int start, int end, const QString &with);
+
     // Replaces [start, end) with the clipboard's text, as one undoable step.
     Q_INVOKABLE int paste(int start, int end);
     Q_INVOKABLE bool copyAll();
@@ -99,15 +122,20 @@ public:
 
     // The text a replacement puts in place of a match: in regex mode $1,
     // ${name} and $$ refer to groups; otherwise it is taken as written.
+    static QRegularExpression buildPattern(const QString &find, bool regex, bool matchCase, bool word,
+                                           QString *error = nullptr);
     static QString expandReplacement(const QRegularExpressionMatch &match, const QString &with, bool regex);
 
 signals:
     void toolsChanged();
+    void tasksChanged();
     void quoteModeChanged();
     void showHiddenChanged();
     void marksChanged();
     void statsChanged();
     void findChanged();
+    // Something went wrong that the window should say out loud.
+    void problem(const QString &message);
 
 public slots:
     // The window's language changed: the tool labels follow.
@@ -120,9 +148,13 @@ private:
     void refind();
     void saveSetting(const QString &key, const QJsonValue &value);
     QRegularExpression pattern(QString *error) const;
+    QVariantMap transform(int selectionStart, int selectionEnd,
+                          const std::function<QString(const QString &, QString *)> &change);
+    void saveTasks();
 
     QString m_settingsPath;
     Ops::Options m_options;
+    QVariantList m_tasks;
     QPointer<QQuickTextDocument> m_document;
     Marks *m_marks = nullptr;
     bool m_showHidden = false;

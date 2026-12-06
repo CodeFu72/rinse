@@ -15,6 +15,7 @@
 #include <QTimer>
 #include <QUrl>
 
+#include "ai.h"
 #include "backend.h"
 #include "cli.h"
 #include "theme.h"
@@ -46,12 +47,15 @@ int main(int argc, char *argv[]) {
     Theme theme;
     Backend backend;
     QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
+    Ai ai;
+    QObject::connect(&translator, &Translator::changed, &ai, &Ai::retranslate);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("ai", &ai);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

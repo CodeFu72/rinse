@@ -21,14 +21,29 @@ const char *Usage = R"(Rinse: paste, rinse, copy.
 
 Usage:
   rinse                    open the window (also: rinse open)
-  rinse clip [TOOL]        clean the clipboard in place (Smart Clean by default)
-  rinse run TOOL... < in   clean standard input with one or more tools, in order
-  rinse ops                list the tools
+  rinse clip [TOOL|TASK]   clean the clipboard in place (Smart Clean by default)
+  rinse run TOOL... < in   clean standard input with tools or saved tasks, in order
+  rinse ops                list the tools and saved tasks
   rinse --help | --version
 
 Add --json to clip, run or ops for output a script can read.
 Smart Clean's quote style comes from the window's setting.
 )";
+
+// A tool id, or the name of a saved task, run on the text. False when it's neither.
+bool runOne(const Backend &settings, const QString &name, QString *text, QString *error) {
+    if (Ops::exists(name)) {
+        *text = Ops::apply(name, *text, settings.options(), error);
+        return true;
+    }
+    const int task = settings.taskIndex(name);
+    if (task < 0)
+        return false;
+    *text = Backend::runSteps(*text, settings.tasks()[task].toMap().value("steps").toList(), settings.options(), error);
+    return true;
+}
+
+bool known(const Backend &settings, const QString &name) { return Ops::exists(name) || settings.taskIndex(name) >= 0; }
 
 void out(const QString &text) {
     QTextStream(stdout) << text;
@@ -60,8 +75,9 @@ bool clipboardTool(const QString &tool, QString *error) {
 
 int clip(const QString &tool, bool json) {
     QString error;
-    if (!Ops::exists(tool)) {
-        err("unknown tool: " + tool + " (rinse ops lists them)");
+    const Backend settings;
+    if (!known(settings, tool)) {
+        err("unknown tool or task: " + tool + " (rinse ops lists them)");
         return 1;
     }
     if (!clipboardTool("wl-paste", &error) || !clipboardTool("wl-copy", &error)) {
@@ -80,8 +96,13 @@ int clip(const QString &tool, bool json) {
             notify("Rinse", "The clipboard has no text.");
         return 0;
     }
-    const Backend settings;
-    const QString after = Ops::apply(tool, before, settings.options());
+    QString after = before;
+    runOne(settings, tool, &after, &error);
+    if (!error.isEmpty()) {
+        notify("Rinse couldn't clean the clipboard", error);
+        err(error);
+        return 1;
+    }
     const int removed = Ops::hiddenCount(before) - Ops::hiddenCount(after);
     if (after == before) {
         if (json)
@@ -118,9 +139,10 @@ int runTools(const QStringList &tools, bool json) {
         err("name at least one tool (rinse ops lists them)");
         return 1;
     }
+    const Backend settings;
     for (const QString &tool : tools)
-        if (!Ops::exists(tool)) {
-            err("unknown tool: " + tool + " (rinse ops lists them)");
+        if (!known(settings, tool)) {
+            err("unknown tool or task: " + tool + " (rinse ops lists them)");
             return 1;
         }
     QFile in;
@@ -129,10 +151,15 @@ int runTools(const QStringList &tools, bool json) {
         return 1;
     }
     const QString before = QString::fromUtf8(in.readAll());
-    const Backend settings;
     QString text = before;
-    for (const QString &tool : tools)
-        text = Ops::apply(tool, text, settings.options());
+    for (const QString &tool : tools) {
+        QString error;
+        runOne(settings, tool, &text, &error);
+        if (!error.isEmpty()) {
+            err(tool + ": " + error);
+            return 1;
+        }
+    }
     if (json)
         printJson({{"text", text}, {"changed", text != before}});
     else
@@ -149,8 +176,17 @@ int listTools(bool json) {
         else
             out(tool["id"].toString().leftJustified(26) + tool["label"].toString() + "\n");
     }
+    const Backend settings;
+    QJsonArray tasks;
+    for (const QVariant &task : settings.tasks()) {
+        const QString name = task.toMap().value("name").toString();
+        if (json)
+            tasks.append(QJsonObject{{"name", name}, {"steps", task.toMap().value("steps").toList().size()}});
+        else
+            out("task: " + name + "\n");
+    }
     if (json)
-        out(QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact)) + "\n");
+        out(QString::fromUtf8(QJsonDocument(QJsonObject{{"tools", list}, {"tasks", tasks}}).toJson(QJsonDocument::Compact)) + "\n");
     return 0;
 }
 
